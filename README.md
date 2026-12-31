@@ -4,6 +4,20 @@ A plugin for Hermes Desktop that shows the files a session changed, as a file li
 
 Tested with Hermes Desktop v1.1.2.
 
+## Screenshots
+
+![File list above the composer, with a folder tree and added and removed line counts](docs/screenshots/file-list.png)
+
+*The Files button and file list.*
+
+![Viewer pane with a split diff and a comment being written on one line](docs/screenshots/viewer.png)
+
+*The Viewer in split view, commenting on a line.*
+
+![Composer holding a review comment with its file, line number and quoted code, not yet sent](docs/screenshots/composer.png)
+
+*The comment added to the composer, ready to send.*
+
 ## Features
 
 - A **Files** button above the composer lists every file the session edited or created, including those of its subagents and kanban workers, as a folder tree with added and removed line counts.
