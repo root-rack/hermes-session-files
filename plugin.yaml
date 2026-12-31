@@ -1,0 +1,5 @@
+name: hermes-session-files
+version: 1.0.0
+author: root-rack
+requires_hermes: ">=1.1.2"
+description: "Diff viewer and file list for everything a session changed, including its subagents and kanban workers, with line comments added to the composer. Read only, no LLM calls."
