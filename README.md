@@ -24,6 +24,8 @@ Tested with Hermes Desktop v1.1.2.
 - A **Viewer** pane shows diffs, unified or split, with scopes Session, Uncommitted, Branch and Last commit.
 - **Review and reply in one pass.** Comment on any line or range in the diff, across as many files as you like. Click **Add N comments** to drop them all into the composer, with their files, line numbers and quoted code, ready to send to your agent. Nothing is sent until you press send.
 - Pick lines by clicking or dragging. Shift-click extends a range.
+- **Viewed marks.** Tick a file's box (☐ becomes ☑) in the Files list or the Viewer to mark it viewed, and click again to mark it unread; the box above the column does the whole list. The mark clears when the plugin sees the file change again; [what it misses](docs/behavior.md#viewed-marks). Marks are per session and survive a restart.
+- Comments not yet added to the composer are kept per session and survive a restart.
 - Read only: it cannot stage, revert, commit or push.
 
 ```mermaid
@@ -82,7 +84,7 @@ Then reload local plugins or restart the app.
 - **Internal routes.** The plugin SDK has no call for reading diffs, so the plugin reads them through `window.hermesDesktop.api` from the app's own backend routes. An app update can change those routes and break features.
 - **Not in the plugin catalog.** Because of that call, it does not meet the catalog's desktop surface rule.
 - **What it reads.** Session transcripts (including other profiles' sessions for kanban workers), your session list, kanban boards, git status and diffs, folder listings, and the contents and metadata of files on the backend. It only makes GET requests, and only to your own Hermes backend.
-- **What it stores.** Its settings and view choices, in the app's local plugin storage.
+- **What it stores.** Its settings and view choices, and per session your viewed marks (file paths, change times, line counts, diff fingerprints) and unsent comments (with their file paths and quoted code), in the app's local plugin storage on this computer, unencrypted. [Limits](docs/behavior.md#what-is-saved).
 - **No LLM calls.** It never calls a model.
 
 ## Settings

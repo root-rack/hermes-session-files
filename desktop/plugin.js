@@ -31,6 +31,11 @@ const MAX_LIST_ROWS = 1000 // rows drawn in the composer list
 const CARD_DONE = new Set(['done', 'archived'])
 const MAX_NEW_CHECKS = 500 // one request per committed file that may be new or gone
 const KEEP_SESSIONS = 3 // sessions whose transcripts and cards stay in memory
+// Bounds on what is saved (viewed marks and unsent comments), the least recently written going first.
+const MAX_SAVED = 30 // sessions
+const MAX_SAVED_CHARS = 500000
+const MAX_MARKS = 500 // per session
+const MAX_NOTE_CHARS = 300000 // unsent comments per session: past this, adding one is refused
 // git's empty tree (SHA-1 and SHA-256 repos): the "before" of a commit that has no parent.
 const EMPTY_TREE = {
   40: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
@@ -60,6 +65,7 @@ const WRAP_ICON = [['path', { d: 'M2 4h12M2 8h10a2 2 0 0 1 0 4H8M10 10l-2 2 2 2M
 const REFRESH_ICON = [['path', { d: 'M3 7a5 5 0 0 1 9-2M13 9a5 5 0 0 1-9 2M12 2v3H9M4 14v-3h3' }]]
 const INDENT = 16 // per tree level
 const NAME_MIN = '6ch' // a file name never gets narrower than this
+const SEE_WIDTH = 28 // the click target of a viewed box: this wide, and as high as its row
 // The tree both file lists draw. A row carries its level as --hd-depth and its list the left padding as
 // --hd-pad, so the guides are one background per row: no extra elements, unbroken from row to row. A folder
 // row is chevron, folder icon, name; a file's mark takes those two slots, so sibling names line up.
@@ -83,6 +89,16 @@ const TREE_CSS = `
 .hd-plus{color:var(--ui-green,#2ea043)}
 .hd-minus{color:var(--ui-red,#f85149)}
 .hd-entry>.hd-label{min-width:${NAME_MIN}}
+.hd-line{display:flex}
+.hd-seen .hd-label,.hd-file.hd-seen>span:nth-child(2){opacity:.5;font-style:italic}
+.hd-see,.hd-see-all{display:flex;align-items:center;justify-content:center;position:relative}
+.hd-see::before,.hd-see-all::before{content:'';box-sizing:border-box;width:12px;height:12px;border:1px solid var(--ui-text-tertiary,#888);border-radius:2px}
+.hd-see:hover::before,.hd-see-all:hover::before{border-color:var(--ui-text-primary,currentColor)}
+.hd-see[aria-pressed=true]::before,.hd-see-all[aria-pressed=true]::before,.hd-see-all[aria-pressed=mixed]::before{border-color:var(--ui-green,#2ea043)}
+.hd-see[aria-pressed=true]::after,.hd-see-all[aria-pressed=true]::after{content:'';position:absolute;left:50%;top:50%;width:3px;height:6px;margin:-5px 0 0 -2.5px;border:solid var(--ui-green,#2ea043);border-width:0 2px 2px 0;transform:rotate(45deg)}
+.hd-see-all[aria-pressed=mixed]::after{content:'';position:absolute;left:50%;top:50%;width:6px;height:2px;margin:-1px 0 0 -3px;background:var(--ui-green,#2ea043)}
+.hd-all{display:flex;justify-content:flex-end;flex:0 0 auto;height:24px;overflow:hidden;scrollbar-gutter:stable}
+.hd-see-all{flex:0 0 ${SEE_WIDTH}px;height:24px;cursor:pointer}
 `
 // Files and Viewer, under the app's coding row. Its sizes (composer/status-stack/coding-row.tsx): text-xs,
 // muted ink, icon 0.875rem from the edge. Spacing is taken from the composer's own padding and row gap,
@@ -94,6 +110,8 @@ const BAR_CSS = `
 .hd-composer-row{display:flex;gap:.5rem;padding-left:max(0px,calc(.5rem - var(--composer-surface-pad-x,.5rem)))}
 [data-portal-composer] .hd-composer{margin:.5rem 0}
 [data-portal-composer] .hd-composer-row{padding-left:.5rem}
+.hd-all>.hd-see-all{padding:0;border:0;background:none;margin-right:1px}
+.hd-line>.hd-see{flex:0 0 ${SEE_WIDTH}px;height:${ROW}px;padding:0;border:0;background:none;cursor:pointer}
 .hd-composer-row button{font:inherit;font-size:.75rem;line-height:1rem;color:var(--ui-text-secondary,inherit);background:var(--ui-bg-quinary,#8881);border:1px solid var(--ui-stroke-secondary,#8886);border-radius:var(--radius-sm,.25rem);padding:.1875rem .625rem;cursor:pointer}
 .hd-composer-row button:hover{color:var(--ui-text-primary,inherit);background:var(--ui-bg-tertiary,#8882);border-color:var(--ui-stroke-primary,#888a)}
 .hd-composer-row button[aria-expanded=true],.hd-composer-row button[aria-pressed=true]{color:var(--ui-text-primary,inherit);background:color-mix(in srgb,var(--ui-accent,currentColor) 18%,transparent);border-color:var(--ui-accent,currentColor)}
@@ -102,7 +120,7 @@ const BAR_CSS = `
 ${TREE_CSS}`
 const WRAP_STYLE = { display: 'flex', flexDirection: 'column', minWidth: 0, width: '100%' }
 const LIST_STYLE = {
-  maxHeight: '40vh', overflowY: 'auto', margin: '0 0 4px', padding: '2px 0', fontSize: '12px',
+  maxHeight: '40vh', overflowY: 'auto', scrollbarGutter: 'stable', margin: '0 0 4px', padding: '2px 0', fontSize: '12px',
   border: '1px solid var(--ui-stroke-tertiary,#8884)', borderRadius: '6px'
 }
 const ENTRY_STYLE = {
@@ -129,7 +147,7 @@ const CSS = `
 .hd svg{display:block}
 .hd-note{color:var(--ui-text-tertiary,#888);padding:2px 6px;white-space:pre-wrap}
 .hd-list{overflow:auto;position:relative;min-height:0}
-.hd-files{flex:0 0 28%;border-bottom:1px solid var(--ui-stroke-tertiary,#8884);--hd-pad:6px}
+.hd-files{scrollbar-gutter:stable;flex:0 0 28%;border-bottom:1px solid var(--ui-stroke-tertiary,#8884);--hd-pad:6px}
 .hd-diff{flex:1 1 0;overflow-x:hidden;font-family:var(--font-mono,monospace);--hd-x:0px}
 .hd-rows{position:absolute;left:0;right:0;top:0}
 .hd-row{display:flex;height:${ROW}px;line-height:${ROW}px;white-space:pre;overflow:hidden}
@@ -144,6 +162,8 @@ const CSS = `
 .hd-mode{display:flex;gap:4px;padding:2px 6px}
 .hd-file[aria-current=true]{background-color:color-mix(in srgb,currentColor 12%,transparent)}
 .hd-file>span:nth-child(2){flex:1;min-width:${NAME_MIN};overflow:hidden;text-overflow:ellipsis}
+.hd .hd-file>.hd-see{flex:0 0 ${SEE_WIDTH}px;height:${ROW}px;margin-right:-6px;border:0;border-radius:0;padding:0;background:none}
+.hd .hd-all>.hd-see-all{border:0;padding:0;background:none}
 .hd-no{flex:0 0 5.5ch;text-align:right;padding-right:1ch;color:var(--ui-text-tertiary,#888);cursor:pointer;user-select:none}
 .hd-sign{flex:0 0 3ch;text-align:center;user-select:none}
 .hd-code{flex:1 1 0;min-width:0;overflow:hidden}
@@ -252,6 +272,36 @@ export function formatMessage(comments) {
   })
   return `Review comments (${comments.length}):\n\n${blocks.join('\n\n')}`
 }
+
+/** A short fingerprint of a diff, to tell that it changed. */
+function hashText(text) {
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619)
+  return `${(h >>> 0).toString(36)}:${text.length}`
+}
+
+/**
+ * A viewed mark holds what was known of the file: r, the time of its last recorded edit; g and the
+ * scope letters, git's line counts; x, gone (1) or not (0); h..., a diff that was shown. Only what
+ * both sides know is compared, so a partial read clears nothing; what the mark lacked is filled in.
+ * A file now known gone was not gone when marked unless the mark says so, or it had no x and git's
+ * counts are the same as then.
+ */
+function compareMark(mark, sig) {
+  let filled = false
+  for (const [key, value] of Object.entries(sig)) {
+    const goneThen = mark.x === undefined && mark.g !== undefined && mark.g !== '-' && mark.g === sig.g
+    if (key === 'x' && value && mark.x !== 1 && !goneThen) return 'changed'
+    // A mark made elsewhere never takes the last commit's numbers: the next commit would clear it.
+    if (mark[key] === undefined) filled ||= !((key === 'c' || key === 'hc') && mark.c === undefined)
+    else if (key === 'r' ? value > mark[key] : value !== mark[key]) return 'changed'
+  }
+  return filled ? 'filled' : ''
+}
+
+/** The viewed box's name, in both lists; the empty or ticked box is drawn by CSS. */
+const seeLabel = seen => (seen ? 'Mark unread' : 'Mark viewed')
+const allLabel = full => (full ? 'Mark all unread' : 'Mark all viewed')
 
 /** git's C-quoting ("\303\274.txt"), which the host's branch and last-turn lists pass through. */
 export function unquotePath(path) {
@@ -902,7 +952,7 @@ function virtualList(cls) {
 
   /** Replaces the drawn rows; the keyboard stays on the folder or group row it was on. */
   const swap = (rows, first) => {
-    const { folder, group } = (layer.contains(document.activeElement) && document.activeElement.dataset) || {}
+    const { folder, group, see } = (layer.contains(document.activeElement) && document.activeElement.dataset) || {}
     if (selected().length) {
       // Kept rows must not leave the document even for a moment, so only the others are touched.
       rows = rows.map((row, k) => reuse(layer.children[first + k - from], row))
@@ -912,6 +962,7 @@ function virtualList(cls) {
     } else layer.replaceChildren(...rows)
     from = first
     if (folder || group) rows.find(row => row.dataset.folder === folder && row.dataset.group === group)?.focus({ preventScroll: true })
+    if (see) rows.find(row => row.dataset.path === see)?.querySelector('.hd-see')?.focus({ preventScroll: true })
     return rows
   }
 
@@ -1032,7 +1083,6 @@ function createController(ctx, host, openPane) {
   const $visible = host.paneVisibility(PANE)
   const cwdBySession = new Map()
   const histories = new Map() // "connection|profile|session" -> what that session wrote
-  const comments = new Map() // repo key -> comment[]
   const prefs = ctx.storage?.get('prefs', {}) || {}
   const settings = { ...DEFAULTS, ...ctx.storage?.get('settings', {}) }
   if (settings.from !== 'anywhere') settings.from = 'folder' // an older build saved "repo"
@@ -1046,9 +1096,174 @@ function createController(ctx, host, openPane) {
     sel: null, pending: null, draft: '', note: '', sending: false,
     openGroups: new Set(), // groups opened in the pane
     viewed: new Set(), // files opened: only then does one under "Other changes" show its counts
-    closed: new Set() // folders folded in the pane
+    closed: new Set(), // folders folded in the pane
+    partial: false, // the shown diff is a fallback: a viewed mark does not take it
+    sig: null // Session scope: path -> what a viewed mark of it would hold
   }
   let ui = null, listSeq = 0, diffSeq = 0, stale = true
+
+  // ── Saved: viewed marks and unsent comments, per session ──
+  // One record a session, the last written last: { h: connection|profile, ids, marks, notes, drafts },
+  // drafts holding at most one half-typed comment per view.
+  // Read on first need, written only when a mark or a comment changes. A chat with no saved history
+  // yet has an id starting "~" and stays in memory.
+
+  let cache = null
+  const passing = record => record.ids[0].startsWith('~')
+  /** `fresh` reads storage again, so another window's writes are not lost. */
+  function records(fresh) {
+    if (!cache || fresh) {
+      const stored = ctx.storage?.get('sessions', [])
+      cache = [...(Array.isArray(stored) ? stored : []), ...(cache || []).filter(r => !ctx.storage || passing(r))]
+    }
+    return cache
+  }
+  const holds = (record, s) => record.h === s.h && record.ids.includes(s.id)
+  const find = s => (s ? records().find(record => holds(record, s)) : undefined)
+  const unsent = record => record.notes.length > 0 || Boolean(record.drafts?.length)
+
+  function persist(list) {
+    const saved = list.filter(record => !passing(record))
+    const sizes = new Map(saved.map(record => [record, JSON.stringify(record).length]))
+    let size = [...sizes.values()].reduce((a, b) => a + b, 0)
+    while (saved.length > 1 && (saved.length > MAX_SAVED || size > MAX_SAVED_CHARS)) {
+      // Marks go before anyone's unsent comments; the one just written, last, stays.
+      const spare = saved.findIndex((record, i) => i < saved.length - 1 && !unsent(record))
+      const [out] = saved.splice(Math.max(0, spare), 1)
+      size -= sizes.get(out)
+    }
+    cache = [...saved, ...list.filter(passing)]
+    ctx.storage?.set('sessions', saved)
+  }
+
+  function change(s, edit) {
+    const list = records(true)
+    const record = list.find(r => holds(r, s)) || { h: s.h, ids: [s.id], marks: {}, notes: [] }
+    edit(record)
+    const rest = list.filter(r => r !== record)
+    persist(Object.keys(record.marks).length || unsent(record) ? [...rest, record] : rest)
+  }
+
+  /** One session under several ids (compaction, or a chat just saved): its records become one. */
+  function link(h, all) {
+    const ids = all.filter(id => !id.startsWith('~'))
+    const hit = record => record.h === h && record.ids.some(id => all.includes(id))
+    const found = records().filter(hit)
+    if (!found.length || (found.length === 1 && ids.every(id => found[0].ids.includes(id)))) return
+    const list = records(true), mine = list.filter(hit)
+    if (!mine.length) return
+    persist([...list.filter(r => !hit(r)), {
+      h, ids: [...new Set([...mine.flatMap(r => r.ids).filter(id => !id.startsWith('~')), ...ids])].slice(-50),
+      marks: Object.assign({}, ...mine.map(r => r.marks)), notes: mine.flatMap(r => r.notes),
+      drafts: Object.values(Object.fromEntries(mine.flatMap(r => r.drafts || []).map(draft => [draft.view, draft])))
+    }])
+  }
+
+  const seen = (s, path) => Object.hasOwn(find(s)?.marks || {}, path)
+
+  /** Both lists show the marks as they now are. Asks nothing. */
+  function marksChanged() {
+    if (summary) summary = { ...summary }
+    for (const fn of [...watchers]) fn()
+    ui?.files.repaint()
+    renderSeeAll()
+  }
+
+  /** A column header's box over these marks. `full`: as many are marked as can be, so a click unmarks. */
+  function seenAll(s, paths) {
+    const marks = find(s)?.marks || {}
+    const count = paths.reduce((n, path) => n + Object.hasOwn(marks, path), 0)
+    return {
+      pressed: !count ? 'false' : count === paths.length ? 'true' : 'mixed',
+      full: count > 0 && count >= Math.min(paths.length, MAX_MARKS)
+    }
+  }
+
+  /** Marks or unmarks every listed file with one write. Past MAX_MARKS, the first in the list are kept. */
+  function toggleAll(s, paths, sigOf) {
+    const { full } = seenAll(s, paths)
+    change(s, record => {
+      const kept = full ? [] : paths.slice(0, MAX_MARKS).map(path => [path, record.marks[path] || sigOf(path)])
+      for (const path of paths) delete record.marks[path]
+      Object.assign(record.marks, Object.fromEntries(kept))
+      const all = Object.keys(record.marks)
+      for (const old of all.slice(0, Math.max(0, all.length - MAX_MARKS))) delete record.marks[old]
+    })
+    marksChanged()
+  }
+
+  const markable = () => state.files.filter(file => !file.path.endsWith('/'))
+
+  function renderSeeAll() {
+    if (!ui) return
+    const c = state.context
+    const paths = c ? markable().map(file => markPath(c, file.path)) : []
+    ui.all.hidden = !paths.length
+    if (!paths.length) return
+    const { pressed, full } = seenAll(c.session, paths)
+    const label = allLabel(full)
+    ui.seeAll.title = label
+    ui.seeAll.setAttribute('aria-label', label)
+    ui.seeAll.setAttribute('aria-pressed', pressed)
+  }
+
+  function toggleSeen(s, path, sig) {
+    change(s, record => {
+      if (Object.hasOwn(record.marks, path)) return void delete record.marks[path]
+      record.marks[path] = sig
+      const paths = Object.keys(record.marks)
+      for (const old of paths.slice(0, Math.max(0, paths.length - MAX_MARKS))) delete record.marks[old]
+    })
+    marksChanged()
+  }
+
+  /** Clears the marks of files that changed since. `sigOf`, what is now known, is asked of marked ones only. */
+  function verify(s, files, pathOfFile, sigOf) {
+    const marks = find(s)?.marks
+    if (!marks) return
+    const due = []
+    for (const file of files) {
+      const path = pathOfFile(file)
+      if (!Object.hasOwn(marks, path)) continue
+      const now = sigOf(file)
+      if (compareMark(marks[path], now)) due.push([path, now])
+    }
+    if (!due.length) return
+    let cleared = false
+    change(s, record => {
+      for (const [path, now] of due) {
+        const mark = Object.hasOwn(record.marks, path) && record.marks[path]
+        const result = mark ? compareMark(mark, now) : ''
+        if (result === 'changed') { delete record.marks[path]; cleared = true }
+        else if (result) record.marks[path] = { ...now, ...mark }
+      }
+    })
+    if (cleared) marksChanged()
+  }
+
+  /** The git scopes' letter in a mark, and a listed file's counts under it. */
+  const SCOPE_KEY = { uncommitted: 'u', branch: 'b', lastCommit: 'c' }
+  const countsOf = file => `${file.added}:${file.removed}`
+  const markPath = (c, path) => (c.scope === 'session' ? path : `${c.root}/${path}`)
+  // A git-only new file is read as its own text until committed, then as git's diff: two keys.
+  const diffKey = (c, file) => (c.scope === 'session'
+    ? `h${state.whole ? 'w' : ''}${file.git ? 'g' : ''}${!file.record && file.isNew && file.status === '?' ? 't' : ''}`
+    : `h${SCOPE_KEY[c.scope]}`)
+  /** A listed file's counts for a mark. 0:0 on an untracked file means git did not count it. */
+  const scopeSig = (scope, file) => (file.status === '?' && !file.added && !file.removed ? {} : { [SCOPE_KEY[scope]]: countsOf(file) })
+
+  function sigInPane(file) {
+    const c = state.context
+    const { path } = file
+    const at = markPath(c, path)
+    const known = c.scope === 'session' ? state.sig?.(at) : { ...summary?.sig?.(at), ...scopeSig(c.scope, file) }
+    return { ...known, ...(state.open === path && state.text && !state.partial && { [diffKey(c, file)]: hashText(state.text) }) }
+  }
+
+  /** A diff just read of a marked file: one that differs from the one marked clears the mark. */
+  function verifyDiff(c, file, text) {
+    verify(c.session, [file], () => markPath(c, file.path), () => ({ [diffKey(c, file)]: hashText(text) }))
+  }
 
   const savePrefs = () => ctx.storage?.set('prefs', { tab: state.scope, split: state.split, wrap: state.wrap })
   const isVisible = () => Boolean(ui && $visible.get() && document.visibilityState !== 'hidden')
@@ -1569,6 +1784,7 @@ function createController(ctx, host, openPane) {
           repo.marked = false // stays "edited" and is asked again
         }
       })
+      if (repo.marked) repo.checked = true
     }
   }
 
@@ -1608,10 +1824,13 @@ function createController(ctx, host, openPane) {
   const unrecorded = (files, repos) =>
     repos.map(repo => ({ ...repo, files: repo.files.filter(file => !files.has(`${repo.root}/${file.path}`)) }))
 
+  /** Listed "M" and adding nothing, before markCommitted has looked: it may be deleted. */
+  const uncheckedGone = (checked, status, added) => !checked && status === 'M' && !added
+
   function gitMap(repos) {
     const git = new Map()
-    for (const { root, base, files } of repos) {
-      for (const { path, status, upTo } of files) git.set(`${root}/${path}`, { root, base, rel: path, status, upTo, untracked: status === '?' })
+    for (const { root, base, files, checked } of repos) {
+      for (const { path, status, upTo, added, removed } of files) git.set(`${root}/${path}`, { root, base, rel: path, status, upTo, untracked: status === '?', n: `${added}:${removed}`, unchecked: uncheckedGone(checked, status, added) })
     }
     return git
   }
@@ -1650,11 +1869,11 @@ function createController(ctx, host, openPane) {
       path: file.key, device: file.device, record: file,
       ...describeWith(file, !file.device && git.get(file.path)), git: file.device ? null : git.get(file.path)
     }))
-    for (const { root, base, files: others } of unrecorded(files, repos)) {
+    for (const { root, base, checked, files: others } of unrecorded(files, repos)) {
       entries.push(...others.map(file => ({
         ...file, path: `${root}/${file.path}`, since: base.slice(0, 7),
         isNew: file.status === '?' || file.status === 'A', deleted: file.status === 'D',
-        git: { root, base, rel: file.path, untracked: file.status === '?' },
+        git: { root, base, rel: file.path, untracked: file.status === '?', n: countsOf(file), unchecked: uncheckedGone(checked, file.status, file.added) },
         // The host gives 0 for a new file it did not count: binary, over 1 MB, or inside a new folder.
         unsure: file.status === '?' && !file.added && !file.removed
       })))
@@ -1665,7 +1884,7 @@ function createController(ctx, host, openPane) {
     return entries.filter(entry => !leftOut(entry.at, cwd))
   }
 
-  function modelOf(walked, cwd, tree, home = cwd) {
+  function modelOf(walked, cwd, tree, session, home = cwd) {
     const { repos = [], gitProblems = [], lost = 0, gitRead, gone: found } = tree
     const files = mergeFiles(walked.agents)
     const entries = listEntries(files, repos, cwd, home, found)
@@ -1681,7 +1900,22 @@ function createController(ctx, host, openPane) {
     const problems = [...walked.problems, ...gitProblems]
     // For the pane only: the Files list shows real read failures, not this standing limit.
     const unlisted = ran ? `${ran} terminal run${ran === 1 ? '' : 's'}: file changes outside git not listed` : ''
-    return { entries, items, problems, unlisted, totals, text: JSON.stringify([items, totals]) }
+    let byPath = null // built when a mark is made
+    const sigOf = e => {
+      const answer = e.record && found?.get(e.at)
+      return {
+        ...(e.record && { r: e.record.ops[e.record.ops.length - 1].at }),
+        // "-": its repo was read and does not list it. An untracked 0:0 is not a count.
+        ...(!e.device && (e.git ? !(e.git.untracked && e.git.n === '0:0') && { g: e.git.n } : repos.some(repo => under(e.at, repo.root)) && { g: '-' })),
+        ...(e.deleted ? { x: 1 } : ((e.git && !e.git.unchecked) || answer?.missing === false) && { x: 0 })
+      }
+    }
+    const sig = path => {
+      byPath ||= new Map(entries.map(e => [e.path, e]))
+      return byPath.has(path) ? sigOf(byPath.get(path)) : undefined
+    }
+    verify(session, entries, e => e.path, sigOf)
+    return { entries, items, problems, unlisted, totals, session, sig, text: JSON.stringify([items, totals]) }
   }
 
   /**
@@ -1765,8 +1999,9 @@ function createController(ctx, host, openPane) {
     state.picked = null
     const drawn = `${JSON.stringify([stamp, cwd])}${model.text}`
     const before = state.context
-    state.context = { key, cwd, route: f.route, scope: 'session', stored: f.stored, drawn, ui }
+    state.context = { key, view: 'session', session: model.session, cwd, route: f.route, scope: 'session', stored: f.stored, drawn, ui }
     state.files = model.entries
+    state.sig = model.sig
     const count = model.items.filter(item => !item.group).length
     const line = model.items.length ? `${count} file${count === 1 ? '' : 's'}.` : 'No files edited or created.'
     state.totals = model.totals && { line, ...model.totals }
@@ -1824,8 +2059,9 @@ function createController(ctx, host, openPane) {
           reason = `Cannot read the file now (${why(error)})`
         }
       }
-      return { lines: [note(`${reason}: showing what the session recorded`), ...recordedDiff(record)] }
+      return { lines: [note(`${reason}: showing what the session recorded`), ...recordedDiff(record)], partial: true }
     }
+    let partial = false
     let lines = recordedDiff(record)
     if (record.device) lines.unshift(note(`On ${record.device}, another machine`))
     if (file.git) {
@@ -1835,20 +2071,23 @@ function createController(ctx, host, openPane) {
         section = section.concat(git.lines.map(line => ({ ...line, e: 'git' })))
         if (git.blank) section.push(note(git.blank))
       } catch (error) {
+        partial = true
         section.push(note(`could not read it: ${why(error)}`))
       }
       // With no recorded diff at all, git's is the only diff there is: it goes first.
       lines = record.ops.every(op => !op.diff && !op.fragment) ? section.concat(lines) : lines.concat(section)
     }
-    return { lines, blank: record.ops.length ? 'No text changes recorded.' : '' }
+    return { lines, blank: record.ops.length ? 'No text changes recorded.' : '', partial }
   }
 
   async function loadSessionDiff(c, file) {
     const seq = ++diffSeq
     try {
-      const { lines, blank = '' } = await sessionDiff(c, file)
+      const { lines, blank = '', partial = false } = await sessionDiff(c, file)
       if (seq !== diffSeq) return
       const text = JSON.stringify([blank, lines])
+      state.partial = partial
+      if (!partial) verifyDiff(c, file, text)
       if (text === state.text) return
       state.text = text
       state.diff = { lines, blank, binary: false, cap: NEW_SHOWN_CHARS, max: lines.reduce((max, l) => Math.max(max, Math.min(l.s.length, NEW_SHOWN_CHARS)), 0) }
@@ -1929,6 +2168,12 @@ function createController(ctx, host, openPane) {
       const { root } = await api(f.route, query('/api/fs/git-root', { path: cwd }))
       if (seq !== listSeq) return
       if (!root) return fail(seq, `Not a git repository: ${cwd}`)
+      const session = { h: hostKey(f.route), id: f.stored || `~${f.sid || ''}` }
+      if (f.stored && f.sid) {
+        // A chat just saved: its half-typed comment must be in the record that is joined.
+        if (state.pending?.session.id === `~${f.sid}`) saveDraft()
+        link(session.h, [f.stored, `~${f.sid}`])
+      }
       const key = `${f.route.connectionId || ''}|${root}`
       const commit = scope === 'lastCommit' ? await headCommit(f.route, root) : null
       if (seq !== listSeq) return
@@ -1938,7 +2183,7 @@ function createController(ctx, host, openPane) {
         resetDiff()
         state.files = []
       }
-      state.context = { key, root, cwd, route: f.route, scope, base, sha: commit?.sha, first: commit?.first }
+      state.context = { key, view: key, session, root, cwd, route: f.route, scope, base, sha: commit?.sha, first: commit?.first }
       if (scope === 'lastCommit' && !commit) return fail(seq, 'No commits yet.', true)
       const list = await api(f.route, query('/api/git/review/list', { path: root, scope: apiScope(scope), ...(base ? { base } : {}) }))
       if (seq !== listSeq) return
@@ -1960,6 +2205,7 @@ function createController(ctx, host, openPane) {
         if (seq !== listSeq) return
       }
       state.files = files
+      verify(session, files, file => `${root}/${file.path}`, file => scopeSig(scope, file))
       state.note = state.files.length
         ? baseNote()
         : scope === 'branch' && !list.base ? 'No base branch found.'
@@ -2026,6 +2272,8 @@ function createController(ctx, host, openPane) {
       if (seq !== diffSeq) return
       const text = reply.diff || ''
       if (file.isNew && text.length > MAX_NEW_BYTES) return showNote(`Too large to show (${(text.length / MAX_NEW_BYTES).toFixed(1)} MB).`)
+      state.partial = false
+      verifyDiff(c, file, text)
       if (text === state.text) return
       state.text = text
       state.diff = parseDiff(text, untracked || file.isNew ? NEW_SHOWN_CHARS : SHOWN_CHARS)
@@ -2091,7 +2339,7 @@ function createController(ctx, host, openPane) {
 
   // ── Comments ──
 
-  const bucket = () => (state.context && comments.get(state.context.key)) || []
+  const bucket = () => (state.context && find(state.context.session)?.notes.filter(c => c.view === state.context.view)) || []
 
   /** The line a selection starts from: with Shift on the same side, the one it started from before. */
   const anchorOf = (index, side, extend) => (extend && state.sel && state.sel.side === side ? state.sel.a : index)
@@ -2105,11 +2353,14 @@ function createController(ctx, host, openPane) {
 
   /** The selection is final: show the editor for it. Focusing it would drop highlighted text. */
   function propose(focus = true) {
+    restoreDraft() // first: text typed in another view is put away, never carried to these lines
     const picked = pickLines(state.diff.lines, state.sel)
     const edit = picked[0]?.l.e
     const where = edit === 'git' ? 'git since session start, ' : edit ? `edit ${edit}, ` : ''
     state.pending = {
       key: state.context.key,
+      view: state.context.view,
+      session: state.context.session,
       file: state.open,
       scope: [SCOPES.find(s => s[0] === state.context.scope)[1], state.context.sha?.slice(0, 7)].filter(Boolean).join(' '),
       label: where + rangeLabel(picked, state.sel.side),
@@ -2121,19 +2372,86 @@ function createController(ctx, host, openPane) {
     if (focus) ui.input.focus()
   }
 
-  const markOf = line => `${line.t}:${line.o}:${line.n}:${line.e || ''}${line.o || line.n ? '' : line.s}`
+  // With the text: a comment never marks a line that now says something else.
+  const markOf = line => `${line.t}:${line.o}:${line.n}:${line.e || 1}:${line.s}`
+
+  /** What is saved of the comment being made. */
+  const savedForm = ({ key, session, ...comment }, note) => ({ ...comment, note })
+  const tooMuch = (session, comment) => {
+    const record = find(session)
+    const others = (record?.drafts || []).filter(draft => draft.view !== comment.view)
+    if (JSON.stringify([...(record?.notes || []), ...others, comment]).length <= MAX_NOTE_CHARS) return false
+    state.note = 'Too much unsent comment text to keep. Add the comments to the composer first.'
+    renderStatus()
+    return true
+  }
+
+  const draftOf = (session, view) => find(session)?.drafts?.find(draft => draft.view === view)
+
+  /** Replaces one view's draft; the other views' drafts stay. */
+  function setDraft(record, view, draft) {
+    const drafts = (record.drafts || []).filter(other => other.view !== view)
+    if (draft) drafts.push(draft)
+    if (drafts.length) record.drafts = drafts
+    else delete record.drafts
+  }
+
+  const draftKey = (session, view) => `${session.h}|${session.id}|${view}`
+  const unkept = new Map() // half-typed comments too big to save, held while the app runs
+
+  /** The half-typed comment, saved when its box or view is left or the app closes, not as it is typed. */
+  function saveDraft() {
+    if (!state.pending || !ui) return
+    const { session, view } = state.pending
+    const draft = ui.input.value.trim() ? savedForm(state.pending, ui.input.value) : undefined
+    unkept.delete(draftKey(session, view))
+    if (JSON.stringify(draftOf(session, view)) === JSON.stringify(draft)) return
+    if (draft && tooMuch(session, draft)) return void unkept.set(draftKey(session, view), draft)
+    change(session, record => setDraft(record, view, draft))
+  }
+
+  /** The box holds this view's half-typed comment only: another's is saved, and this one's put back. */
+  function restoreDraft() {
+    const c = state.context
+    if (!c) return
+    const held = state.pending
+    if (held) {
+      if (held.key === c.key && (c.scope === 'session' || held.session.id === c.session.id)) return
+      saveDraft()
+      state.pending = null
+      ui.input.value = ''
+    }
+    if (ui.input.value) return
+    const draft = unkept.get(draftKey(c.session, c.view)) || draftOf(c.session, c.view)
+    if (!draft) return
+    const { note, ...pending } = draft
+    state.pending = { ...pending, key: c.key, session: c.session }
+    ui.input.value = note
+  }
+
+  const dropDraft = () => {
+    if (!state.pending) return
+    const { session, view } = state.pending
+    unkept.delete(draftKey(session, view))
+    if (draftOf(session, view)) change(session, record => setDraft(record, view))
+  }
 
   function addComment() {
     const note = ui.input.value.trim()
     if (!note || !state.pending) return
-    const list = comments.get(state.pending.key) || []
-    list.push({ ...state.pending, note })
-    comments.set(state.pending.key, list)
+    const { session } = state.pending
+    const comment = { ...savedForm(state.pending, note), id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
+    if (tooMuch(session, comment)) return
+    change(session, record => { record.notes.push(comment); setDraft(record, comment.view) })
+    unkept.delete(draftKey(session, comment.view))
     cancelComment()
   }
 
+  const dropComments = (session, ids) => change(session, record => { record.notes = record.notes.filter(c => !ids.has(c.id)) })
+
   function cancelComment() {
     ui?.dropDrag() // Esc or Ctrl+Enter with the button still held
+    dropDraft()
     state.pending = state.sel = null
     if (ui) ui.input.value = ''
     renderDiff(false)
@@ -2144,7 +2462,7 @@ function createController(ctx, host, openPane) {
     const list = [...bucket()]
     const insert = host.composer?.insertText
     if (!list.length || !insert || state.sending) return
-    const key = state.context.key
+    const { session } = state.context
     state.sending = true
     renderComments()
     let ok = false
@@ -2154,7 +2472,7 @@ function createController(ctx, host, openPane) {
       ok = false
     }
     state.sending = false
-    if (ok === true) comments.set(key, (comments.get(key) || []).filter(c => !list.includes(c)))
+    if (ok === true) dropComments(session, new Set(list.map(c => c.id)))
     state.note = ok === true ? 'Added to the composer. Not sent.' : 'The composer did not take the text. Comments kept.'
     renderStatus()
     renderDiff(false)
@@ -2247,8 +2565,21 @@ function createController(ctx, host, openPane) {
         countCells(file).forEach(([cls, text], i) => changed.append(...(i === 1 ? [' '] : []), el('span', cls, text)))
       }
       row.append(el('span', 'hd-mark', mark), el('span', '', file.name), changed)
+      if (state.context && !file.path.endsWith('/')) {
+        const viewed = seen(state.context.session, markPath(state.context, file.path))
+        const label = seeLabel(viewed)
+        const see = el('button', 'hd-see')
+        see.type = 'button'
+        see.title = label
+        see.setAttribute('aria-label', label)
+        see.setAttribute('aria-pressed', String(viewed))
+        see.dataset.see = file.path
+        if (viewed) row.classList.add('hd-seen')
+        row.append(see)
+      }
       return row
     })
+    renderSeeAll()
     renderDiff(false)
     renderComments()
   }
@@ -2333,7 +2664,9 @@ function createController(ctx, host, openPane) {
     }
     ui.diff.set(state.split ? rows.length : lines.length, state.split ? side : unified,
       state.wrap && d ? { key: state.split ? rows : lines, heights } : null)
-    renderHint()
+    // Which comments still match is told by the diff now shown.
+    if (bucket().length) renderComments()
+    else renderHint()
   }
 
   /** Says how to comment, while there are lines to pick and no editor open. */
@@ -2343,19 +2676,28 @@ function createController(ctx, host, openPane) {
 
   function renderComments() {
     if (!ui) return
+    restoreDraft()
+    const c = state.context
     const list = bucket()
-    const pending = state.pending && state.pending.key === state.context?.key ? state.pending : null
+    // A repo's key is shared by its sessions; the Session scope's is the session itself.
+    const pending = state.pending && c && state.pending.key === c.key
+      && (c.scope === 'session' || state.pending.session.id === c.session.id) ? state.pending : null
     ui.editor.hidden = !pending
     ui.editorLabel.textContent = pending ? `${pending.file}, ${pending.label}` : ''
+    const d = state.diff
+    const shown = d?.lines.length && list.some(comment => comment.file === state.open) ? (d.marks ||= new Set(d.lines.map(markOf))) : null
     ui.list.replaceChildren(...list.map(comment => {
       const row = el('div', 'hd-item')
       const remove = button('×', () => {
-        list.splice(list.indexOf(comment), 1)
+        dropComments(c.session, new Set([comment.id]))
         renderDiff(false)
         renderComments()
       })
       remove.setAttribute('aria-label', 'Delete comment')
-      row.append(el('span', '', `${comment.file}, ${comment.label}: ${comment.note}`), remove)
+      const moved = shown && comment.file === state.open && !comment.marks.every(mark => shown.has(mark))
+      const text = el('span', '', `${moved ? '[not in this diff] ' : ''}${comment.file}, ${comment.label}: ${comment.note}`)
+      text.title = comment.quote.join('\n')
+      row.append(text, remove)
       return row
     }))
     const can = typeof host.composer?.insertText === 'function'
@@ -2381,7 +2723,10 @@ function createController(ctx, host, openPane) {
   const wantsPane = () => state.scope === 'session' && isVisible()
 
   function publish(next) {
-    if (next?.text === summary?.text) return
+    if (next?.text === summary?.text) {
+      if (next) summary.sig = next.sig // the same list can come from newer edits
+      return
+    }
     summary = next
     if (next) {
       counts.delete(next.sid)
@@ -2446,11 +2791,13 @@ function createController(ctx, host, openPane) {
       run.own = false // a failed read is still owed
       const entry = own ? await sync(f.route, f.stored, cwd).catch(error => { run.own = true; throw error }) : kept
       if (started !== epoch) return
+      const session = { h: hostKey(f.route), id: f.stored }
+      link(session.h, [f.stored, ...entry.ledger.segments, ...(f.sid ? [`~${f.sid}`] : [])])
       const tree = treeFor(entry.comments || entry.key)
       const show = async (walked, last, listOnly) => {
         if (started !== epoch) return
-        const model = modelOf(walked, cwd, tree, tree.gitCwd === cwd ? tree.home : cwd)
-        if (watchers.size) publish({ sid: f.sid, cwd, items: model.items, problems: model.problems, totals: model.totals, text: JSON.stringify([f.sid, cwd, model.problems]) + model.text })
+        const model = modelOf(walked, cwd, tree, session, tree.gitCwd === cwd ? tree.home : cwd)
+        if (watchers.size) publish({ sid: f.sid, cwd, session, sig: model.sig, items: model.items, problems: model.problems, totals: model.totals, text: JSON.stringify([f.sid, cwd, model.problems]) + model.text })
         // Moves with every git answer and every recorded write or run.
         const stamp = [tree.reads, ...walked.agents.map(a => a.entry.ledger.ran.size + a.entry.ledger.seen.size)]
         if (wantsPane() && !listOnly) await paint(f, cwd, entry, model, last, stamp)
@@ -2589,6 +2936,16 @@ function createController(ctx, host, openPane) {
     mode.append(...modes.map(m => m[1]))
     mode.hidden = true
     const files = virtualList('hd-files')
+    const all = el('div', 'hd-all')
+    const seeAll = el('button', 'hd-see-all')
+    seeAll.type = 'button'
+    all.hidden = true
+    all.append(seeAll)
+    seeAll.addEventListener('click', () => {
+      const c = state.context
+      const listed = new Map(markable().map(file => [markPath(c, file.path), file]))
+      toggleAll(c.session, [...listed.keys()], path => sigInPane(listed.get(path)))
+    })
     const empty = el('div', 'hd-note')
     const diff = virtualList('hd-diff')
     const x = el('div', 'hd-x')
@@ -2607,7 +2964,7 @@ function createController(ctx, host, openPane) {
     editor.append(editorLabel, input, button('Comment', addComment), button('Cancel', cancelComment))
     const sendButton = button('', () => void send())
     box.append(editor, list, sendButton)
-    root.append(style, bar, status, mode, files.box, empty, diff.box, x, hint, box)
+    root.append(style, bar, status, mode, all, files.box, empty, diff.box, x, hint, box)
     container.append(root)
 
     const toggleGroup = name => {
@@ -2627,6 +2984,8 @@ function createController(ctx, host, openPane) {
       return true
     }
     files.box.addEventListener('click', event => {
+      const see = event.target.closest('[data-see]')?.dataset.see
+      if (see) return toggleSeen(state.context.session, markPath(state.context, see), sigInPane(state.files.find(file => file.path === see)))
       const row = event.target.closest('[data-path]')
       if (row) return void openFile(row.dataset.path)
       toggleRow(event.target.closest('[data-group],[data-folder]'))
@@ -2787,13 +3146,15 @@ function createController(ctx, host, openPane) {
       const delta = event.shiftKey ? event.deltaY || event.deltaX : event.deltaX
       if (delta) x.scrollLeft += delta
     }, { passive: true })
+    input.addEventListener('change', saveDraft) // fires on leaving the box, after typing
+    window.addEventListener('pagehide', saveDraft)
     input.addEventListener('keydown', event => {
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) addComment()
       else if (event.key === 'Escape') cancelComment()
       event.stopPropagation()
     })
 
-    ui = { scopes, views, wrap, status, mode, modes, files, empty, diff, x, comments: box, list, editor, editorLabel, input, send: sendButton, hint, dropDrag }
+    ui = { scopes, views, wrap, status, mode, modes, all, seeAll, files, empty, diff, x, comments: box, list, editor, editorLabel, input, send: sendButton, hint, dropDrag }
 
     const unbind = SESSION_ATOMS.map(name => host.state[name]?.listen?.(schedulePane))
     unbind.push($visible.listen(visible => visible && schedulePane()))
@@ -2811,6 +3172,7 @@ function createController(ctx, host, openPane) {
     return () => {
       for (const off of unbind) off?.()
       document.removeEventListener('visibilitychange', onPage)
+      window.removeEventListener('pagehide', saveDraft)
       stopDrag() // unmounting mid-drag: nothing left to propose
       stopPress()
       observer?.disconnect()
@@ -2818,6 +3180,7 @@ function createController(ctx, host, openPane) {
       root.remove()
       if (ui?.input !== input) return // a newer mount owns the state
       listSeq++
+      saveDraft()
       state.draft = input.value
       resetDiff() // a remount re-reads and redraws the open file
       renderDiff(false) // the list's row builder holds the lines until replaced
@@ -2927,7 +3290,7 @@ function createController(ctx, host, openPane) {
   // A composer that is not the focused one shows what it last had; the focused one, only what is read.
   const lastFor = sid => (sid === (read(host.state.focusedSessionId) ?? null) ? undefined : counts.get(sid))
 
-  return { settings: () => ({ ...settings }), configure, mount, subscribe, expand, listShown, reveal, lastFor, summary: () => summary, viewed: path => state.viewed.has(path) }
+  return { settings: () => ({ ...settings }), configure, mount, subscribe, expand, listShown, reveal, lastFor, summary: () => summary, viewed: path => state.viewed.has(path), seen, toggleSeen, seenAll, toggleAll }
 }
 
 /** Names of the host APIs this build lacks. Anything listed means: register nothing. */
@@ -3026,14 +3389,20 @@ export default {
         const indent = (style, item) => ({ ...style, '--hd-depth': item.depth, paddingLeft: `${8 + item.depth * INDENT}px` })
         const row = item => {
           const cells = countCells(item).flatMap(([cls, text], i) => [i === 1 && ' ', h('span', { key: cls, className: cls }, text)])
-          return h('button', {
-            key: item.path, type: 'button', className: 'hd-entry hd-tree', 'data-path': item.path, style: indent(ENTRY_STYLE, item),
+          const viewed = controller.seen(mine.session, item.path)
+          const label = seeLabel(viewed)
+          const entry = h('button', {
+            type: 'button', className: 'hd-entry hd-tree', 'data-path': item.path, style: indent(ENTRY_STYLE, item),
             title: `${item.path}\n${item.says}${item.since ? `\ngit, since ${item.since}` : ''}${item.why ? `\nNot counted: ${item.why}` : ''}`,
             onClick: () => { setOpenFor(null); controller.reveal(item) }
           },
           h('span', { className: 'hd-mark' }, item.mark),
           h('span', { className: 'hd-label' }, item.name),
           h('span', { className: 'hd-counts' }, (!item.group || controller.viewed(item.path)) && cells))
+          return h('div', { key: item.path, className: `hd-line${viewed ? ' hd-seen' : ''}` }, entry, !item.path.endsWith('/') && h('button', {
+            type: 'button', className: 'hd-see', 'aria-label': label, title: label, 'aria-pressed': viewed,
+            onClick: () => controller.toggleSeen(mine.session, item.path, { ...mine.sig(item.path) })
+          }))
         }
         const note = (text, key) => h('div', { key, className: 'hd-gap', style: { ...DIM, padding: '1px 8px' } }, text)
         const toggle = item => h('button', {
@@ -3052,8 +3421,18 @@ export default {
         const counted = mine ? items.filter(item => !item.group).length : last?.count || 0
         const totals = mine ? mine.totals : last?.totals
         const hidden = rows.slice(MAX_LIST_ROWS).filter(item => item.path).length
+        const listed = open ? items.filter(item => !item.path.endsWith('/')).map(item => item.path) : []
+        const header = () => {
+          const { pressed, full } = controller.seenAll(mine.session, listed)
+          const label = allLabel(full)
+          return h('div', { className: 'hd-all' }, h('button', {
+            type: 'button', className: 'hd-see-all', 'aria-label': label, title: label, 'aria-pressed': pressed,
+            onClick: () => controller.toggleAll(mine.session, listed, path => ({ ...mine.sig(path) }))
+          }))
+        }
         return h('div', { className: 'hd-composer', ref: composerTips, style: WRAP_STYLE },
           h('style', null, BAR_CSS),
+          listed.length > 0 && header(),
           open && h('div', { className: 'hd-files-list', style: { ...LIST_STYLE, '--hd-pad': '8px', ...columnWidths(items) } },
             rows.slice(0, MAX_LIST_ROWS).map(item => (item.toggle ? toggle(item) : item.folder ? folderRow(item)
               : item.header === undefined ? row(item) : heading(item))),
