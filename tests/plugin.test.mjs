@@ -895,7 +895,7 @@ test('wrapped rows of a huge diff are estimated, measured when drawn and estimat
   const n = 20000
   // 140 characters: two rows in unified at 700px (86 columns), four in a split half (41 columns).
   const long = 'x'.repeat(140)
-  const big = `@@ -1,${n} +1,${n} @@\n` + Array.from({ length: n }, (_, i) => `-${long}`).join('\n') + '\n'
+  const big = `@@ -1,${n} +1,${n} @@\n` + Array.from({ length: n }, () => `-${long}`).join('\n') + '\n'
     + Array.from({ length: n }, (_, i) => (i === 3 ? '+odd' : '+y')).join('\n') + '\n'
   const env = await boot({ diffs: { 'a.js': big } })
   await env.mount()
@@ -1439,6 +1439,7 @@ const messageCalls = env => env.requests.filter(r => r.path.includes('/messages'
 test('the preview is stored capped and coloured; cleanPreview and splitPatch read the real formats', () => {
   assert.deepEqual(cleanPreview(REAL.changed), { text: '@@ -1,3 +1,3 @@\n a\n-b\n+B\n c', cut: false })
   assert.equal(cleanPreview(REAL.cut).cut, true)
+  // eslint-disable-next-line no-control-regex -- asserts no ESC (ANSI colour) is left
   assert.doesNotMatch(cleanPreview(REAL.cut).text, /\x1b|omitted|review|→/)
   assert.deepEqual(splitPatch(`${REAL.patch}\n--- a/w/n\n+++ b/w/n\n@@ -0,0 +1 @@\n+-- x\n# Deleted: gone\n# Moved: a -> b`)
     .map(s => [s.name, s.created, s.deleted, s.movedTo]), [
@@ -1841,7 +1842,7 @@ test('folders fold by click and keyboard, say how many files they hold, and a pi
 })
 
 test('files directly in a home, elsewhere or on another machine stay in their own trees', async () => {
-  const { env, close } = await nested(['/home/u/notes.md', '/home/u/.config/app.toml'])
+  const { close } = await nested(['/home/u/notes.md', '/home/u/.config/app.toml'])
   await click($('.hd-changes'))
   await click($('.hd-toggle'))
   assert.deepEqual(drawn(), ['▾ dev', '  ▾ backlog', '    A todo.md', '  ▾ hermes-session-files/desktop', '    A plugin.js',
@@ -2410,7 +2411,7 @@ test('committed new and deleted files are not called edited', async () => {
   })
   const close = await env.composers('s1')
   assert.equal(refs(env).filter(r => r.includes(':') && !r.startsWith('HEAD@')).length, 0, 'marks nobody can see are not asked for')
-  assert.deepEqual(stats.sort(), ['/repo/edited.py', '/repo/gone.py', '/repo/removed.py', '/repo/trimmed.py'], 'only the age of files that remove lines, for the count')
+  assert.deepEqual(stats.sort(), ['/repo/edited.py', '/repo/gone.py', '/repo/trimmed.py'], 'only the age of unrecorded files that remove lines, for the count')
   await click($('.hd-changes'))
   assert.deepEqual(entries().map(e => e.slice(0, 2)), [
     ['A', 'by_shell.py'], ['M', 'edited.py'], ['D', 'gone.py'], ['M', 'grown.py'],
@@ -2763,7 +2764,7 @@ test('git-only rows older than the session or in Hermes stores are not counted; 
   h.tool('terminal', { command: 'make', workdir: '/repo' }, 'ok')
   const start = 1700000001 * 1000
   const env = await bootSession({
-    h, visible: false, state: { cwd: atom('') },
+    h, visible: false, state: anywhere(),
     repos: {
       '/repo': [row('old.py', 1, 1), row('fresh.py', 1, 1), row('appended.py', 1, 0), row('moved.py', 0, 0, '?')],
       '/home/u/.hermes/skills': [row('x/SKILL.md', 1, 1), row('y/SKILL.md', 3, 0), row('z/SKILL.md', 1, 1, '?')]
@@ -4324,4 +4325,376 @@ test('a deleted file marked before it was looked for keeps its mark when the lis
   assert.equal(control().getAttribute('aria-pressed'), 'true')
   assert.equal(env.store.sessions[0].marks['/repo/old.js'].x, 1)
   await close()
+})
+
+// ── Identities, loads in flight and release ──
+
+/** A promise and the function that resolves it. */
+const gate = () => { let open; const wait = new Promise(resolve => { open = resolve }); return { wait, open } }
+const setAll = async pairs => { await React.act(async () => { for (const [a, value] of pairs) a.set(value) }); await settle() }
+const hideWindow = () => Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+const showWindow = async () => { delete document.visibilityState; document.dispatchEvent(new window.Event('visibilitychange')); await settle() }
+
+test('comments of the review still on screen do not go into the next session', async () => {
+  let held = null
+  const env = await boot({ respond: url => (held && url.pathname === '/api/fs/git-root' ? held.wait : undefined) })
+  await env.mount()
+  await click(fileRow('a.js'))
+  await comment('for the first', () => gutter(1))
+  held = gate()
+  await setAll([[env.state.focusedStoredSessionId, 'stored2']])
+  await click(byText('Add 1 comment'))
+  assert.deepEqual(env.inserted, [])
+  assert.match($('.hd').textContent, /another session\. Comments kept/)
+  assert.equal(saved(env)[0].notes.length, 1)
+  held.open({ root: '/repo' })
+  await settle()
+  await env.unmount()
+})
+
+test('a chat with no ID yet takes no comments or marks and saves nothing, until it has one', async () => {
+  const env = await boot({ state: { focusedStoredSessionId: atom(null) } })
+  await env.mount()
+  await click(fileRow('a.js'))
+  assert.equal($$('.hd-see').length, 0)
+  assert.equal(seeAllBox().closest('.hd-all').hidden, true)
+  assert.equal($('.hd-hint').hidden, false)
+  assert.match($('.hd-hint').textContent, /off until this chat has an ID/)
+  await click(gutter(1))
+  assert.equal($('.hd-editor').hidden, true)
+  assert.equal($$('.hd-sel').length, 0)
+  assert.equal(env.store.sessions, undefined)
+  await setAll([[env.state.focusedStoredSessionId, 'stored1']])
+  assert.equal($('.hd-hint').textContent, 'Click a line, or drag over line numbers, to comment')
+  await comment('now', () => gutter(1))
+  await click(see('a.js'))
+  assert.deepEqual(saved(env).map(r => r.ids), [['stored1']])
+  await env.unmount()
+})
+
+test('with no session folder no git is looked for; recorded edits still show', async () => {
+  const h = history()
+  h.write('/w/made.py', 'x\n', REAL.created)
+  h.tool('terminal', { command: 'cd /other/project && make' }, 'ok')
+  const env = await bootSession({ h, state: { cwd: atom('') }, repos: { '/other/project': [row('theirs.js', 1, 0)] } })
+  const close = await env.composers('s1')
+  await env.mount()
+  assert.deepEqual(env.paths().filter(p => p === '/api/fs/git-root' || p.startsWith('/api/git/')), [])
+  assert.match($('.hd > .hd-note').textContent, /Git information is unavailable/)
+  assert.equal(badge(), 'Files 1')
+  await close()
+  await env.unmount()
+})
+
+test('a half-typed comment does not follow to another profile', async () => {
+  const env = await boot()
+  await env.mount()
+  await click(fileRow('a.js'))
+  await click(gutter(1))
+  $('textarea').value = 'default only'
+  await setAll([[env.state.profile, 'work']])
+  await click(labelled('Refresh'))
+  assert.equal($('.hd-editor').hidden, true)
+  assert.equal($('textarea').value, '')
+  await setAll([[env.state.profile, 'default']])
+  await click(labelled('Refresh'))
+  assert.equal($('textarea').value, 'default only')
+  await env.unmount()
+})
+
+test('a comment quotes only what the line shows', async () => {
+  const long = `${'x'.repeat(2000)}UNSEEN`
+  const env = await boot({ diffs: { 'a.js': `@@ -0,0 +1 @@\n+${long}\n` } })
+  await env.mount()
+  await click(fileRow('a.js'))
+  await comment('long', () => gutter(1))
+  assert.equal($$('.hd-marked').length, 1)
+  assert.doesNotMatch($('.hd-item').textContent, /not in this diff/)
+  assert.doesNotMatch(JSON.stringify(env.store), /UNSEEN/)
+  await click(byText('Add 1 comment'))
+  assert.match(env.inserted[0][1], /\n\+x{2000}…\n/)
+  assert.doesNotMatch(env.inserted[0][1], /UNSEEN/)
+  await env.unmount()
+})
+
+test('a patch of two files that end alike is split between them', () => {
+  const h = history()
+  const section = name => `--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-b\n+c\n`
+  h.tool('patch', { mode: 'patch', patch: '' }, { success: true, diff: section('src/a.js') + section('a.js'), files_modified: ['/repo/src/a.js', '/repo/a.js'] })
+  const ledger = loaded.newLedger()
+  loaded.applyRows(ledger, h.rows, '/repo')
+  assert.deepEqual([...ledger.files.values()].map(f => [f.path, f.ops.length]), [['/repo/src/a.js', 1], ['/repo/a.js', 1]])
+})
+
+test('a confirmed deletion clears the viewed mark, an unclear answer does not', async () => {
+  const h = history()
+  h.write('/w/made.py', 'x\n', REAL.created)
+  const disk = new Set(['/w/made.py'])
+  let unclear = false
+  const env = await onDisk(h, disk, { respond: url => { if (unclear && url.pathname === '/api/fs/stat') throw new Error('500: disk busy') } })
+  const close = await env.composers('s1')
+  await click($('.hd-changes'))
+  await click($('.hd-line .hd-see'))
+  disk.clear()
+  unclear = true
+  await env.turn()
+  assert.ok(env.store.sessions[0].marks['/w/made.py'])
+  unclear = false
+  await env.turn()
+  assert.equal(badge(), 'Files 0')
+  assert.deepEqual(env.store.sessions, [])
+  disk.add('/w/made.py')
+  await click($('.hd-changes'))
+  await click($('.hd-changes'))
+  assert.equal($('.hd-line .hd-see').getAttribute('aria-pressed'), 'false')
+  await close()
+})
+
+/** 42 written files, all gone, with the stats held back until `open`. */
+async function heldStats() {
+  const h = history()
+  for (let i = 0; i < 42; i++) h.write(`/w/f${i}`, 'x\n', REAL.created)
+  const other = history('stored2')
+  const held = gate()
+  const env = await onDisk(h, new Set(), {
+    sessions: { stored1: h.rows, stored2: other.rows },
+    respond: url => (url.pathname === '/api/fs/stat' ? held.wait.then(() => { throw new Error('404: File not found') }) : undefined)
+  })
+  const close = await env.composers('s1')
+  await click($('.hd-changes'))
+  assert.equal(env.stats().length, 6)
+  const release = async () => { held.open(); for (let i = 0; i < 3; i++) await settle() }
+  return { env, close, release }
+}
+
+test('no further batch is asked once nothing shows the session', async () => {
+  const { env, close, release } = await heldStats()
+  await close()
+  await release()
+  assert.equal(env.stats().length, 6)
+})
+
+test('a hidden window starts no further batch, and asks the rest when shown', async () => {
+  const { env, close, release } = await heldStats()
+  try {
+    hideWindow()
+    await release()
+    assert.equal(env.stats().length, 6)
+  } finally { await showWindow() }
+  for (let i = 0; i < 3; i++) await settle()
+  assert.equal(new Set(env.stats()).size, 42)
+  assert.equal(badge(), 'Files 0')
+  await close()
+})
+
+test('a session switch starts no further batch, and the return asks the rest', async () => {
+  const { env, close, release } = await heldStats()
+  await setAll([[env.state.focusedStoredSessionId, 'stored2']])
+  await release()
+  assert.equal(env.stats().length, 6)
+  await setAll([[env.state.focusedStoredSessionId, 'stored1']])
+  for (let i = 0; i < 3; i++) await settle()
+  assert.equal(new Set(env.stats()).size, 42)
+  assert.equal(badge(), 'Files 0')
+  await close()
+})
+
+test('Last commit: a hidden window starts no further batch and reads the commit when shown', async () => {
+  const held = gate()
+  const files = Array.from({ length: 20 }, (_, i) => row(`n${i}.js`, 1, 0))
+  const env = await boot({ tab: 'lastCommit', files, respond: url => (url.searchParams.get('ref')?.includes(':') ? held.wait : undefined) })
+  await env.mount()
+  const asked = () => refs(env).filter(ref => ref.includes(':')).length
+  assert.equal(asked(), 6)
+  try {
+    hideWindow()
+    held.open({ sha: 'aaaa' })
+    await settle()
+    assert.equal(asked(), 6)
+  } finally { await showWindow() }
+  assert.equal(asked(), 20)
+  assert.equal($$('.hd-file').length, 20)
+  await env.unmount()
+})
+
+test('a recorded file is not asked its age, and one deletion is asked once', async () => {
+  const h = history()
+  h.patch('/repo/edited.js', REAL.patch.replaceAll('/w/a.py', '/repo/edited.js'))
+  const env = await bootSession({
+    h, visible: false, state: { cwd: atom('/repo') }, repos: { '/repo': [row('edited.js', 1, 1), row('gone.js', 0, 3)] },
+    respond: url => { if (url.pathname === '/api/fs/stat') throw new Error('404: File not found') }
+  })
+  const close = await env.composers('s1')
+  env.requests.length = 0
+  await click($('.hd-changes')) // one refresh
+  assert.deepEqual(env.requests.filter(r => r.path.startsWith('/api/fs/stat')).map(r => new URL(r.path, 'http://x').searchParams.get('path')), ['/repo/gone.js'])
+  assert.equal($$('.hd-entry').find(e => e.dataset.path === '/repo/gone.js').querySelector('.hd-mark').textContent, 'D')
+  await close()
+})
+
+test('the session ledger is not kept once the composer and pane are gone', async () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc')
+  const h = history()
+  h.write('/w/held.py', 'x\n', REAL.created)
+  let file = null
+  const set = Map.prototype.set
+  Map.prototype.set = function (key, value) {
+    if (key === '/w/held.py' && value?.ops) file = new WeakRef(value)
+    return set.call(this, key, value)
+  }
+  try {
+    const env = await bootSession({ h, state: anywhere() })
+    const close = await env.composers('s1')
+    await env.mount()
+    // jsdom 29 keeps a removed sheet, and so whatever drew it.
+    document.querySelectorAll('style').forEach(s => s.remove())
+    await env.unmount()
+    await close()
+    document.body.replaceChildren()
+    await settle()
+    assert.equal($('.hd-diff'), null)
+    assert.ok(file, 'the ledger was seen')
+    for (let i = 0; i < 5; i++) { await new Promise(done => setTimeout(done)); gc() }
+    assert.equal(file.deref(), undefined)
+    assert.ok(env, 'the plugin itself is still there')
+  } finally { Map.prototype.set = set }
+})
+
+test('"local" and no connection are one machine, for what is saved under either', async () => {
+  const note = (id, view, text) => ({ id, view, file: 'a.js', label: 'line 1', scope: 'Uncommitted', quote: ['+x'], marks: [], note: text })
+  const env = await boot({ state: { connectionId: atom('local') } })
+  env.store.sessions = [
+    { h: 'local|default', ids: ['stored1'], marks: { '/repo/a.js': { u: '3:2' } }, notes: [note('1', 'local|/repo', 'said as local')] },
+    { h: '|default', ids: ['stored1'], marks: {}, notes: [note('2', '|/repo', 'said as none')] }
+  ]
+  await env.mount()
+  assert.deepEqual($$('.hd-item span').map(s => s.textContent), ['a.js, line 1: said as local', 'a.js, line 1: said as none'])
+  assert.equal(isSeen('a.js'), true)
+  await env.unmount()
+})
+
+test('a comment made in a "local" tile on a remote window is there when the window is local', async () => {
+  const env = await boot({ state: { focusedSessionOwner: atom({ connectionId: 'local', profile: 'default' }) } })
+  await env.mount()
+  await click(fileRow('a.js'))
+  await comment('from the tile', () => gutter(1))
+  await setAll([[env.state.focusedSessionOwner, null], [env.state.connectionId, 'local']])
+  assert.equal($$('.hd-item').length, 1)
+  await env.unmount()
+})
+
+test('two drafts for one view under "local" and no connection: the older is kept as a comment', async () => {
+  const draft = (view, note) => ({ view, file: 'a.js', label: 'line 1', scope: 'Uncommitted', quote: ['+x'], marks: [], note })
+  const env = await boot({ state: { connectionId: atom('local') } })
+  env.store.sessions = [
+    { h: 'local|default', ids: ['stored1'], marks: {}, notes: [], drafts: [draft('local|/repo', 'older')] },
+    { h: '|default', ids: ['stored1'], marks: {}, notes: [], drafts: [draft('|/repo', 'newer')] }
+  ]
+  await env.mount()
+  assert.deepEqual($$('.hd-item span').map(s => s.textContent), ['a.js, line 1: older'])
+  await click(fileRow('a.js'))
+  assert.equal($('textarea').value, 'newer')
+  await click(see('a.js')) // something is written: the comment is now in storage, with its id
+  assert.deepEqual(env.store.sessions[0].notes.map(n => [n.note, Boolean(n.id)]), [['older', true]])
+  await click(labelled('Delete comment'))
+  assert.equal($$('.hd-item').length, 0)
+  assert.deepEqual(env.store.sessions[0].notes, [])
+  await env.unmount()
+})
+
+// The window moves to "vm" while the session stays a tile owned by "local".
+const toRemoteWindow = env => setAll([[env.state.focusedSessionOwner, { connectionId: 'local', profile: 'default' }], [env.state.connectionId, 'vm']])
+const askedOf = (env, path) => [...new Set(env.requests.filter(r => r.path.startsWith(path)).map(r => r.connectionId))]
+
+test('a file is read from the session\'s machine after the window\'s connection changes', async () => {
+  const h = history()
+  h.write('/w/new.py', 'one\ntwo\n', REAL.created)
+  const env = await bootSession({ h, state: { ...anywhere(), connectionId: atom('local') }, disk: { '/w/new.py': 'x\n' } })
+  const close = await env.composers('s1')
+  await env.mount()
+  await click($$('.hd-file')[0])
+  env.requests.length = 0
+  await toRemoteWindow(env)
+  await click(labelled('Refresh'))
+  assert.deepEqual(askedOf(env, '/api/fs/read-text'), ['local'])
+  await env.unmount()
+  await close()
+})
+
+test('a subagent is read from the session\'s machine after the window\'s connection changes', async () => {
+  const h = history()
+  h.tool('delegate_task', { tasks: [{ goal: 'fix the parser now' }] }, { delegation_id: 'd' })
+  const c = history('child1')
+  c.write('/w/sub.py', 'one\n', REAL.created)
+  const env = await bootSession({ h, sessions: { stored1: h.rows, child1: c.rows }, state: { ...anywhere(), connectionId: atom('local') }, disk: { '/w/sub.py': 'x\n' },
+    respond: url => (url.pathname === '/api/sessions/search' ? { results: [{ session_id: 'child1', parent_session_id: 'stored1' }] } : undefined) })
+  const close = await env.composers('s1')
+  await env.mount()
+  env.requests.length = 0
+  await toRemoteWindow(env)
+  c.write('/w/sub2.py', 'two\n', REAL.created)
+  await env.emit('sessions.changed', { payload: { changes: [{ profile: 'default', session_ids: ['child1'] }] } })
+  assert.deepEqual(askedOf(env, '/api/sessions/child1/'), ['local'])
+  await env.unmount()
+  await close()
+})
+
+test('linking a compacted chat keeps the older half-typed comment as a comment', async () => {
+  const h = history()
+  h.write('/w/new.py', 'one\n', REAL.created)
+  for (const r of h.rows) r.session_id = 'seg1'
+  h.write('/w/new2.py', 'one\n', REAL.created)
+  h.rows[h.rows.length - 1].session_id = 'stored1'
+  const env = await bootSession({ h, state: { ...anywhere(), connectionId: atom('local') }, disk: { '/w/new.py': 'x\n' } })
+  const draft = note => ({ view: 'session', file: '/w/new.py', label: 'line 1', scope: 'Session', quote: ['+x'], marks: [], note })
+  env.store.sessions = [
+    { h: 'local|default', ids: ['seg1'], marks: {}, notes: [], drafts: [draft('older')] },
+    { h: '|default', ids: ['stored1'], marks: {}, notes: [], drafts: [draft('newer')] }
+  ]
+  const close = await env.composers('s1')
+  await env.mount()
+  assert.deepEqual(saved(env).map(r => [r.notes.map(n => n.note), r.drafts.map(n => n.note)]), [[['older'], ['newer']]])
+  assert.ok(saved(env)[0].notes[0].id, 'it can be deleted')
+  await env.unmount()
+  await close()
+})
+
+test('a mark made on a file restored after it was found deleted outlives the next tool event', async () => {
+  const h = history()
+  h.write('/w/made.py', 'x\n', REAL.created)
+  const disk = new Set(), files = [row('made.py', 1, 0, '?')]
+  const env = await onDisk(h, disk, { tab: 'uncommitted', visible: true, files, respond: url => (url.pathname === '/api/fs/git-root' ? { root: '/w' }
+    : url.pathname === '/api/git/review/list' ? { files: url.searchParams.get('scope') === 'uncommitted' ? files : [], base: 'abc' } : undefined) })
+  const close = await env.composers('s1')
+  await env.turn()
+  await env.mount()
+  assert.deepEqual(env.stats(), ['/w/made.py'], 'looked for, and not found')
+  disk.add('/w/made.py') // restored by a shell command
+  await click(see('made.py'))
+  await env.emit('tool.complete', { session_id: 's1', payload: { name: 'write_file', args: {} } })
+  assert.equal(isSeen('made.py'), true)
+  await env.unmount()
+  await close()
+})
+
+test('a comment saved with a long line in full still finds that line', async () => {
+  const long = 'x'.repeat(2500)
+  const note = (id, text) => ({ id, view: 'vm|/repo', file: 'a.js', label: 'line 1', scope: 'Uncommitted', quote: [`+${text}`], marks: [`+:0:1:1:${text}`], note: id })
+  const env = await boot({ diffs: { 'a.js': `@@ -0,0 +1 @@\n+${long}\n` } })
+  env.store.sessions = [{ h: 'vm|default', ids: ['stored1'], marks: {}, notes: [note('same', long), note('other', `${long}y`)] }]
+  await env.mount()
+  await click(fileRow('a.js'))
+  assert.deepEqual($$('.hd-item span').map(s => s.textContent.startsWith('[not in this diff]')), [false, true])
+  assert.equal($$('.hd-diff .hd-marked').length, 1)
+  await env.unmount()
+})
+
+test('with no session folder, patched files that end alike stay apart', () => {
+  const h = history()
+  const section = name => `--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-a\n+${name}\n`
+  h.tool('patch', { mode: 'patch' }, { success: true, diff: section('src/a.js') + section('a.js'), files_modified: ['/repo/src/a.js', '/repo/a.js'] })
+  const ledger = loaded.newLedger()
+  loaded.applyRows(ledger, h.rows, '')
+  assert.deepEqual([...ledger.files.values()].map(f => [f.path, f.ops.length]), [['/repo/src/a.js', 1], ['/repo/a.js', 1]])
 })
