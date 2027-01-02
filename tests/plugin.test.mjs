@@ -33,6 +33,7 @@ const sdk = {
   SegmentedControl: ({ options, value, onChange }) => options.map(o =>
     React.createElement('button', { key: o.id, className: 'seg', 'aria-pressed': o.id === value, onClick: () => onChange(o.id) }, o.label))
 }
+sdk.MessageTextContent = ({ text, previewOnly, media }) => React.createElement('pre', { className: 'md', 'data-safe': String(previewOnly && !media) }, text)
 globalThis.__sdk = sdk
 globalThis.__react = React
 const loaded = await import('data:text/javascript,' + encodeURIComponent(SOURCE
@@ -2270,7 +2271,13 @@ test('a list entry opens the pane on that file: diff for an edited one, whole fi
 
   await pick('built.py')
   assert.match(diffText(), /\+built now/)
-  assert.equal($('.hd-mode').hidden, true, 'a new file is already whole')
+  assert.equal($('.hd-mode').hidden, false, 'a new file opens as a diff and can be read whole')
+  await click(byText('Full file'))
+  assert.doesNotMatch(diffText(), /\+built/)
+  assert.match(diffText(), /built now/)
+  assert.equal($$('.hd-diff .hd-add').length, 0)
+  await click($$('.hd-mode button')[0])
+  assert.match(diffText(), /\+built now/)
   assert.deepEqual([env.params(-1).session_id, env.params(-1).profile], ['w1', 'coder'])
   await close()
   await env.unmount()
@@ -4698,3 +4705,136 @@ test('with no session folder, patched files that end alike stay apart', () => {
   loaded.applyRows(ledger, h.rows, '')
   assert.deepEqual([...ledger.files.values()].map(f => [f.path, f.ops.length]), [['/repo/src/a.js', 1], ['/repo/a.js', 1]])
 })
+
+test('a Markdown file has a rendered preview; other files and a commit\'s changed files do not', async () => {
+  const env = await boot({
+    files: [{ path: 'n.md', status: '?', added: 4, removed: 0 }, { path: 'a.js', status: 'M', added: 3, removed: 2 }],
+    diffs: { 'n.md': '@@ -0,0 +1,4 @@\n+---\n+a: 1\n+---\n+# Title\n' }
+  })
+  await env.mount()
+  const shown = name => !$$('.hd-mode button').find(b => b.textContent === name).hidden
+  await click(fileRow('n.md'))
+  assert.equal($$('.hd-diff .hd-add').length, 4)
+  await click(byText('Preview'))
+  assert.equal($('.hd-preview .md').textContent, '```yaml\na: 1\n```\n# Title')
+  assert.equal($('.hd-preview .md').dataset.safe, 'true')
+  assert.ok($('.hd').classList.contains('hd-previewing'))
+  await click(byText('Full file'))
+  assert.equal($('.hd-preview'), null)
+  assert.equal($$('.hd-diff .hd-add').length, 0)
+  await click(fileRow('a.js'))
+  assert.equal(shown('Preview'), false)
+  assert.equal(shown('Full file'), true)
+  assert.equal($('.hd-preview'), null)
+  await env.unmount()
+})
+
+test('switching modes asks nothing when what is loaded serves the new mode', async () => {
+  const env = await boot({
+    files: [{ path: 'n.md', status: '?', added: 1, removed: 0 }, { path: 'c.md', status: 'M', added: 3, removed: 2 }],
+    diffs: { 'n.md': '@@ -0,0 +1 @@\n+# New\n' },
+    respond: url => (url.pathname === '/api/fs/read-text' ? { text: '---\r\na: 1\r\n---\r\n# T\r\n', byteSize: 20 } : undefined)
+  })
+  await env.mount()
+  const asked = async name => {
+    const before = env.requests.length
+    await click(byText(name))
+    return env.requests.length - before
+  }
+  await click(fileRow('n.md'))
+  for (const name of ['Full file', 'Preview', 'Diff', 'Preview', 'Full file', 'Diff']) assert.equal(await asked(name), 0, `new file: ${name}`)
+  assert.equal($$('.hd-diff .hd-add').length, 1)
+  await click(fileRow('c.md'))
+  assert.equal(await asked('Full file'), 1, 'a changed file is read once')
+  assert.equal(await asked('Preview'), 0)
+  assert.match($('.hd-preview .md').textContent, /^```yaml\na: 1\r?\n```/, 'CRLF front matter')
+  assert.equal(await asked('Full file'), 0)
+  assert.equal($$('.hd-diff .hd-add').length, 0)
+  assert.equal(await asked('Diff'), 1)
+  assert.equal(await asked('Preview'), 1)
+  await env.unmount()
+})
+
+test('a new Session file that cannot be read shows its recorded diff and note, not a preview', async () => {
+  const h = history()
+  h.write('/w/gone.md', '# kept\n', REAL.created)
+  const env = await bootSession({ state: anywhere(), h, disk: {} })
+  await env.mount()
+  await click(fileRow('/w/gone.md'))
+  for (const name of ['Preview', 'Full file', 'Preview']) {
+    const before = env.requests.length
+    await click(byText(name))
+    assert.equal(env.requests.length, before, name)
+    assert.equal($('.hd-preview'), null)
+    assert.equal($('.hd').classList.contains('hd-previewing'), false)
+    assert.match(diffText(), /Cannot read the file now.*\+one/)
+  }
+  await env.unmount()
+})
+
+test('a mode clicked while another git scope loads is kept and throws nothing', async t => {
+  let release = null
+  let hold = false
+  const env = await boot({
+    respond: url => hold && url.pathname === '/api/git/review/list' ? new Promise(resolve => { release = () => resolve({ files: env.files, base: 'abc' }) }) : undefined
+  })
+  const errors = []
+  const report = event => { errors.push(event.message); event.preventDefault() }
+  window.addEventListener('error', report)
+  t.after(() => window.removeEventListener('error', report))
+  await env.mount()
+  await click(fileRow('a.js'))
+  hold = true
+  await click(byText('Branch'))
+  await click(byText('Full file'))
+  assert.ok(release, 'the list is still held')
+  await React.act(async () => release())
+  await settle()
+  assert.deepEqual(errors, [])
+  assert.equal(byText('Full file').getAttribute('aria-pressed'), 'true')
+  await env.unmount()
+})
+
+test('Refresh in Session says it is loading until the read is drawn, also when nothing changed', async () => {
+  const h = history()
+  h.write('/w/new.md', 'v1\n', REAL.created)
+  let hold = null
+  const env = await bootSession({ state: anywhere(), h, disk: { '/w/new.md': 'v1\n' }, respond: url => (hold && url.pathname.endsWith('/messages') ? hold.then(() => serve({ stored1: h.rows })(url)) : undefined) })
+  await env.mount()
+  await click(fileRow('/w/new.md'))
+  const said = () => /Loading…/.test($('.hd').textContent)
+  await click($('.hd-refresh'))
+  assert.equal(said(), false, 'a finished read replaces it')
+  assert.match($('.hd').textContent, /1 file\./)
+  assert.match(diffText(), /v1/)
+  let release
+  hold = new Promise(resolve => { release = resolve })
+  await click($('.hd-refresh'))
+  assert.equal(said(), true)
+  release()
+  await settle()
+  assert.equal(said(), false)
+  await env.unmount()
+})
+
+for (const [name, reply] of [['fails', () => () => { throw new Error('gone') }], ['succeeds with nothing to check on disk', () => serve({ stored1: [] })]]) {
+  test(`a Refresh that ${name} while the window is hidden is not left on Loading`, async () => {
+    let release = null, hold = null
+    const env = await bootSession({ state: anywhere(), h: history(), disk: {}, respond: url => {
+      if (!url.pathname.endsWith('/messages')) return undefined
+      return hold ? hold.then(() => reply()(url)) : serve({ stored1: [] })(url)
+    } })
+    await env.mount()
+    hold = new Promise(resolve => { release = resolve })
+    await click($('.hd-refresh'))
+    assert.match($('.hd').textContent, /Loading…/)
+    hideWindow()
+    try {
+      release()
+      await settle()
+      hold = null
+    } finally { await showWindow() }
+    assert.doesNotMatch($('.hd').textContent, /Loading…/)
+    await env.unmount()
+  })
+}
