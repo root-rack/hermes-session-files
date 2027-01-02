@@ -3963,3 +3963,365 @@ test('a read still queued for the previous session does not publish over the new
   assert.equal(badge(), 'Files 1')
   await close()
 })
+
+// ── Viewed marks and saved comments ──────────────────────────────────────────
+
+/** A restart: a new plugin instance over the storage the last one left, through JSON as the app keeps it. */
+async function restart(env, options) {
+  const store = JSON.parse(JSON.stringify(env.store))
+  const next = await boot(options)
+  Object.assign(next.store, store) // saved marks and comments are read on first need, after this
+  return next
+}
+const see = path => fileRow(path)?.querySelector('.hd-see')
+const isSeen = path => see(path).getAttribute('aria-pressed') === 'true'
+const saved = env => env.store.sessions ?? []
+
+test('a file is marked viewed and unread with one control, stays listed, survives a restart, and asks nothing', async () => {
+  const env = await boot()
+  await env.mount()
+  const asked = env.requests.length
+  await click(see('a.js'))
+  assert.equal(env.requests.length, asked, 'marking asks nothing and opens nothing')
+  assert.equal(isSeen('a.js'), true)
+  assert.equal(see('a.js').getAttribute('aria-label'), 'Mark unread')
+  assert.ok(fileRow('a.js').classList.contains('hd-seen'))
+  assert.equal(isSeen('b.js'), false)
+  await env.unmount()
+  const again = await restart(env)
+  await again.mount()
+  assert.equal(isSeen('a.js'), true)
+  await click(see('a.js'))
+  assert.equal(isSeen('a.js'), false)
+  assert.equal(fileRow('a.js').classList.contains('hd-seen'), false)
+  assert.deepEqual(saved(again), [], 'an unmarked session keeps nothing')
+  await again.unmount()
+})
+
+test('a mark clears when git counts or the opened diff change, and only then', async () => {
+  const env = await boot()
+  await env.mount()
+  await click(fileRow('a.js'))
+  await click(see('a.js'))
+  await click(see('b.js'))
+  await click(labelled('Refresh'))
+  assert.deepEqual([isSeen('a.js'), isSeen('b.js')], [true, true])
+  // The same counts, other text: told by the open diff.
+  env.diffs['a.js'] = '@@ -1 +1 @@\n-x\n+y\n'
+  env.files = [env.files[0], { path: 'b.js', status: 'M', added: 2, removed: 0 }]
+  await click(labelled('Refresh'))
+  assert.deepEqual([isSeen('a.js'), isSeen('b.js')], [false, false])
+  await env.unmount()
+})
+
+test('Session: a recorded edit or a terminal change clears the mark, in both lists, without extra requests', async () => {
+  const h = history()
+  h.write('/repo/a.js', 'x\n', REAL.created)
+  h.write('/repo/b.js', 'x\n', REAL.created)
+  const repos = { '/repo': [row('a.js', 2, 0, '?'), row('b.js', 2, 0, '?')] }
+  const env = await bootSession({ h, repos, state: { cwd: atom('/repo') } })
+  const close = await env.composers('s1')
+  await click($('.hd-changes'))
+  const control = path => $$('.hd-line').find(line => line.querySelector('.hd-entry').dataset.path === path).querySelector('.hd-see')
+  const pressed = () => $$('.hd-line').map(line => line.querySelector('.hd-see').getAttribute('aria-pressed'))
+  const asked = env.requests.length
+  await click(control('/repo/a.js'))
+  await click(control('/repo/b.js'))
+  assert.equal(env.requests.length, asked)
+  assert.deepEqual(pressed(), ['true', 'true'])
+  await env.emit('message.complete', { session_id: 's1' })
+  assert.deepEqual(pressed(), ['true', 'true'], 'a quiet turn clears nothing')
+  h.patch('/repo/a.js', '--- a//repo/a.js\n+++ b//repo/a.js\n@@ -1 +1 @@\n-b\n+c\n')
+  await env.emit('tool.complete', { session_id: 's1', payload: { name: 'patch' } })
+  assert.deepEqual(pressed(), ['false', 'true'])
+  h.tool('terminal', { command: 'echo y >> /repo/b.js' }, { output: '', exit_code: 0 })
+  repos['/repo'] = [row('a.js', 2, 0, '?'), row('b.js', 3, 0, '?')]
+  await env.emit('message.complete', { session_id: 's1' })
+  assert.deepEqual(pressed(), ['false', 'false'])
+  await close()
+})
+
+test('a file deleted outside git loses its mark', async () => {
+  const h = history()
+  h.write('/w/kept.py', 'x\n')
+  const disk = new Set(['/w/kept.py'])
+  const env = await onDisk(h, disk)
+  const close = await env.composers('s1')
+  await click($('.hd-changes'))
+  await click($('.hd-see'))
+  await click($('.hd-changes'))
+  await click($('.hd-changes'))
+  assert.equal($('.hd-see').getAttribute('aria-pressed'), 'true')
+  disk.delete('/w/kept.py')
+  await click($('.hd-changes'))
+  await click($('.hd-changes'))
+  assert.equal($('.hd-see').getAttribute('aria-pressed'), 'false')
+  await close()
+})
+
+test('unsent comments survive a restart, leave storage when added or deleted, and are kept when the line changes', async () => {
+  const env = await boot()
+  await env.mount()
+  await click(fileRow('a.js'))
+  await comment('first', () => gutter(1))
+  await comment('second', () => gutter(2))
+  assert.equal(saved(env)[0].notes.length, 2)
+  await env.unmount()
+  const again = await restart(env, { diffs: { 'a.js': '@@ -10 +10 @@\n-other\n+line\n' } })
+  await again.mount()
+  await click(fileRow('a.js'))
+  assert.equal($$('.hd-item').length, 2)
+  assert.equal($$('.hd-marked').length, 0, 'nothing moves onto another line')
+  assert.match($('.hd-item').textContent, /^\[not in this diff\] a\.js, line 10: first/)
+  assert.equal($('.hd-item span').title, ' keep')
+  await click($('[aria-label="Delete comment"]'))
+  assert.deepEqual(saved(again)[0].notes.map(n => n.note), ['second'])
+  await click(byText('Add 1 comment'))
+  assert.match(again.inserted[0][1], /old line 11 .*\n```diff\n--- old dashes\n```\nsecond/)
+  assert.deepEqual(saved(again), [])
+  await again.unmount()
+})
+
+test('a half-typed comment is saved on leaving the box, not per keystroke, and comes back after a restart', async () => {
+  const env = await boot()
+  await env.mount()
+  await click(fileRow('a.js'))
+  await click(gutter(1))
+  $('textarea').value = 'half typed'
+  $('textarea').dispatchEvent(new window.Event('input', { bubbles: true }))
+  assert.deepEqual(saved(env), [])
+  $('textarea').dispatchEvent(new window.Event('change', { bubbles: true }))
+  assert.equal(saved(env)[0].drafts[0].note, 'half typed')
+  await env.unmount()
+  const again = await restart(env)
+  await again.mount()
+  assert.equal($('textarea').value, 'half typed')
+  assert.equal($('.hd-editor').hidden, false)
+  await click(byText('Cancel'))
+  assert.deepEqual(saved(again), [])
+  await again.unmount()
+})
+
+test('what is saved is per session and bounded, marks going before unsent comments', async () => {
+  const env = await boot()
+  const record = (i, notes = []) => ({ h: 'vm|default', ids: [`old${i}`], marks: { x: {} }, notes })
+  env.store.sessions = [record(0, [{ note: 'keep me', view: 'session', marks: [], quote: [] }]), ...Array.from({ length: 29 }, (_, i) => record(i + 1))]
+  await env.mount()
+  await click(see('a.js'))
+  const ids = saved(env).map(r => r.ids[0])
+  assert.equal(ids.length, 30)
+  assert.deepEqual([ids[0], ids[1], ids.at(-1)], ['old0', 'old2', 'stored1'])
+  env.state.focusedStoredSessionId.set('stored2')
+  await settle()
+  await click(labelled('Refresh'))
+  assert.equal(isSeen('a.js'), false, 'another session has its own marks')
+  await env.unmount()
+})
+
+const seeAllBox = () => $('.hd-see-all')
+const pressedState = node => node.getAttribute('aria-pressed')
+
+test('the column box marks all listed files, then all unread, shows mixed, with one write and no request', async () => {
+  const env = await boot()
+  await env.mount()
+  let writes = 0
+  const set = env.ctx.storage.set
+  env.ctx.storage.set = (key, value) => { if (key === 'sessions') writes++; set(key, value) }
+  const asked = env.requests.length
+  const state = () => [pressedState(seeAllBox()), seeAllBox().getAttribute('aria-label')]
+  assert.deepEqual(state(), ['false', 'Mark all viewed'])
+  await click(see('a.js'))
+  assert.deepEqual(state(), ['mixed', 'Mark all viewed'])
+  writes = 0
+  await click(seeAllBox())
+  assert.equal(writes, 1)
+  assert.deepEqual([isSeen('a.js'), isSeen('b.js')], [true, true])
+  assert.deepEqual(state(), ['true', 'Mark all unread'])
+  await click(seeAllBox())
+  assert.equal(writes, 2)
+  assert.deepEqual([isSeen('a.js'), isSeen('b.js')], [false, false])
+  assert.deepEqual(state(), ['false', 'Mark all viewed'])
+  assert.deepEqual(saved(env), [])
+  assert.equal(env.requests.length, asked, 'nothing asked, nothing opened')
+  await env.unmount()
+})
+
+test('the column box keeps to the mark limit and can still unmark a longer list', async () => {
+  const files = Array.from({ length: 503 }, (_, i) => ({ path: `f${String(i).padStart(3, '0')}.js`, status: 'M', added: 1, removed: 0 }))
+  const env = await boot({ files })
+  await env.mount()
+  await click(seeAllBox())
+  assert.equal(Object.keys(saved(env)[0].marks).length, 500)
+  assert.deepEqual([pressedState(seeAllBox()), seeAllBox().getAttribute('aria-label')], ['mixed', 'Mark all unread'])
+  await click(seeAllBox())
+  assert.deepEqual(saved(env), [])
+  await env.unmount()
+})
+
+test('the Files list has the same column box, over folded files too', async () => {
+  const h = history()
+  h.write('/repo/a.js', 'x\n', REAL.created)
+  h.write('/repo/dir/b.js', 'x\n', REAL.created)
+  const env = await bootSession({ h, repos: { '/repo': [row('a.js', 2, 0, '?'), row('dir/b.js', 2, 0, '?')] }, state: { cwd: atom('/repo') } })
+  const close = await env.composers('s1')
+  await click($('.hd-changes'))
+  const asked = env.requests.length
+  await click($$('.hd-folder').at(-1))
+  assert.equal($$('.hd-line').length, 1)
+  await click(seeAllBox())
+  assert.equal(pressedState(seeAllBox()), 'true')
+  assert.equal(Object.keys(saved(env)[0].marks).length, 2)
+  await click(seeAllBox())
+  assert.equal(pressedState(seeAllBox()), 'false')
+  assert.deepEqual(saved(env), [])
+  assert.equal(env.requests.length, asked)
+  assert.ok($('.hd-files-list'), 'the list stays open')
+  await close()
+})
+
+test('the mark on a deleted file survives a restart with the list closed', async () => {
+  const h = history()
+  h.write('/repo/a.js', 'x\n', REAL.created)
+  const repos = { '/repo': [row('a.js', 2, 0, '?'), row('old.js', 0, 3)] }
+  const respond = url => {
+    if (url.pathname === '/api/fs/stat' && url.searchParams.get('path') === '/repo/old.js') throw new Error('404: File not found')
+  }
+  const options = { h, repos, respond, state: { cwd: atom('/repo') } }
+  const env = await bootSession(options)
+  let close = await env.composers('s1')
+  await click($('.hd-changes'))
+  const control = () => $$('.hd-line').find(line => line.querySelector('.hd-entry').dataset.path === '/repo/old.js').querySelector('.hd-see')
+  await click(control())
+  await close()
+  const store = JSON.parse(JSON.stringify(env.store))
+  assert.equal(store.sessions[0].marks['/repo/old.js'].x, 1)
+  const again = await bootSession({ ...options, state: { cwd: atom('/repo') } })
+  Object.assign(again.store, store)
+  close = await again.composers('s1') // the list stays closed: deletions are not looked for
+  await again.emit('message.complete', { session_id: 's1' })
+  assert.ok(again.store.sessions[0].marks['/repo/old.js'])
+  await click($('.hd-changes'))
+  assert.equal(control().getAttribute('aria-pressed'), 'true')
+  await close()
+})
+
+test('committing a file of a new folder, uncounted until then, keeps its mark', async () => {
+  const h = history()
+  h.tool('terminal', { command: 'mkdir n && echo x > n/a.js' }, { output: '', exit_code: 0 })
+  const repos = { '/repo': [row('n/a.js', 0, 0, '?')] }
+  const env = await bootSession({ h, repos, state: { cwd: atom('/repo') } })
+  const close = await env.composers('s1')
+  await click($('.hd-changes'))
+  await click($('.hd-see'))
+  h.tool('terminal', { command: 'git commit -am n' }, { output: '', exit_code: 0 })
+  repos['/repo'] = [row('n/a.js', 2, 0, 'M')]
+  await env.emit('message.complete', { session_id: 's1' })
+  assert.equal($('.hd-see').getAttribute('aria-pressed'), 'true')
+  await close()
+})
+
+test('committing a new file marked while open keeps its mark: its text and git’s diff are not compared', async () => {
+  const h = history()
+  h.tool('terminal', { command: 'echo x > a.js' }, { output: '', exit_code: 0 })
+  const repos = { '/repo': [row('a.js', 1, 0, '?')] }
+  const session = await bootSession({ h, repos, disk: { '/repo/a.js': 'x\n' }, state: { cwd: atom('/repo') },
+    respond: url => url.pathname === '/api/git/review/diff' ? { diff: '@@ -0,0 +1 @@\n+x\n' } : undefined })
+  await session.mount()
+  await click(fileRow('/repo/a.js'))
+  await click(see('/repo/a.js'))
+  h.tool('terminal', { command: 'git commit -am a' }, { output: '', exit_code: 0 })
+  repos['/repo'] = [row('a.js', 1, 0, 'A')]
+  await session.emit('message.complete', { session_id: 's1' })
+  assert.equal(isSeen('/repo/a.js'), true)
+  await session.unmount()
+})
+
+test('viewing Last commit adds nothing of it to a mark made in Uncommitted', async () => {
+  const env = await boot()
+  await env.mount()
+  await click(see('a.js'))
+  await click(byText('Last commit'))
+  await click(fileRow('a.js'))
+  assert.equal(isSeen('a.js'), true)
+  assert.deepEqual(Object.keys(saved(env)[0].marks['/repo/a.js']).filter(key => key === 'c' || key === 'hc'), [])
+  env.files = [{ path: 'a.js', status: 'M', added: 9, removed: 9 }]
+  await click(labelled('Refresh'))
+  assert.equal(isSeen('a.js'), true)
+  await env.unmount()
+})
+
+test('adding or cancelling a comment leaves the half-typed one of another view', async () => {
+  const env = await boot()
+  await env.mount()
+  await click(fileRow('a.js'))
+  await click(gutter(1))
+  $('textarea').value = 'uncommitted thought'
+  $('textarea').dispatchEvent(new window.Event('change', { bubbles: true }))
+  await env.unmount()
+  const h = history()
+  h.write('/repo/s.js', 'one\n', REAL.created)
+  const again = await bootSession({ h, disk: { '/repo/s.js': 'one\n' }, state: { cwd: atom('/repo') } })
+  Object.assign(again.store, JSON.parse(JSON.stringify(env.store)), { prefs: { tab: 'session' } })
+  await again.mount()
+  await click(fileRow('/repo/s.js'))
+  await comment('session note', () => gutter(0))
+  await click(gutter(0))
+  $('textarea').value = 'second session thought'
+  $('textarea').dispatchEvent(new window.Event('change', { bubbles: true }))
+  assert.deepEqual(saved(again)[0].drafts.map(d => d.note), ['uncommitted thought', 'second session thought'])
+  await click(byText('Cancel'))
+  assert.deepEqual(saved(again)[0].drafts.map(d => d.note), ['uncommitted thought'])
+  await again.unmount()
+})
+
+const leaveBox = text => {
+  $('textarea').value = text
+  $('textarea').dispatchEvent(new window.Event('change', { bubbles: true }))
+}
+
+test('half-typed text stays with its view, and an older half of it does not come back', async () => {
+  const h = history()
+  h.write('/repo/s.js', 'one\n', REAL.created)
+  const repos = { '/repo': [row('a.js', 3, 2)] }
+  const env = await bootSession({ h, repos, disk: { '/repo/s.js': 'one\n' }, state: { cwd: atom('/repo') } })
+  await env.mount()
+  await click(fileRow('/repo/s.js'))
+  await click(gutter(0))
+  leaveBox('half')
+  await click(byText('Uncommitted'))
+  assert.equal($('textarea').value, '')
+  await click(fileRow('a.js'))
+  await click(gutter(1))
+  assert.equal($('textarea').value, '')
+  leaveBox('uncommitted thought')
+  await click(byText('Session'))
+  assert.equal($('textarea').value, 'half')
+  await click(byText('Uncommitted'))
+  assert.equal($('textarea').value, 'uncommitted thought')
+  await click(byText('Session'))
+  await click(fileRow('/repo/s.js'))
+  await click(gutter(0))
+  leaveBox('half and the rest')
+  await click(byText('Comment'))
+  assert.equal($('textarea').value, '')
+  assert.deepEqual(saved(env)[0].drafts.map(d => d.note), ['uncommitted thought'])
+  await env.unmount()
+})
+
+test('a deleted file marked before it was looked for keeps its mark when the list opens', async () => {
+  const h = history()
+  h.write('/repo/a.js', 'x\n', REAL.created)
+  const repos = { '/repo': [row('a.js', 2, 0, '?'), row('old.js', 0, 10)] }
+  const env = await bootSession({ h, repos, state: { cwd: atom('/repo') }, tab: 'uncommitted', respond: url => {
+    if (url.pathname === '/api/fs/stat' && url.searchParams.get('path') === '/repo/old.js') throw new Error('404: File not found')
+  } })
+  const close = await env.composers('s1')
+  await env.mount()
+  await click(see('old.js'))
+  await env.unmount()
+  await click($('.hd-changes'))
+  const control = () => $$('.hd-line').find(line => line.querySelector('.hd-entry').dataset.path === '/repo/old.js').querySelector('.hd-see')
+  assert.equal(control().getAttribute('aria-pressed'), 'true')
+  assert.equal(env.store.sessions[0].marks['/repo/old.js'].x, 1)
+  await close()
+})

@@ -14,6 +14,31 @@ The full detail: what is counted, how files are read, and what is missed.
 - "Add N comments" appends file, line range, quoted lines and note to the chat composer (host.composer.insertText). Never sends.
 - Read only: no stage, revert, commit or push.
 
+## Viewed marks
+Every file row in the Files list and the Viewer (all four scopes) has a square box; ticked means viewed, and clicking it again marks the file unread. Its click target is 28px wide and as high as the row (18px); clicking it does not open the file. A viewed name is dimmed and italic and stays in place. Marking asks the backend nothing.
+
+The box above the column (28×24px target) marks every file in that list viewed, and when all are, marks them all unread. That covers files in folded folders, under Other changes (folded or not) and past the Files list's row limit. It shows a dash when only some are viewed. A session keeps 500 marks: in a longer list the first 500 files are marked, the box keeps the dash, and the next click unmarks them.
+
+A mark clears when something the plugin reads anyway says the file changed:
+- a newer recorded `write_file` or `patch`, including by subagents and workers;
+- git's added or removed line counts for it moved, or git started listing it (this is how terminal edits are seen, when git is next read: at the end of a turn, or on opening the list or Refresh);
+- it was found deleted;
+- a diff shown for it differs from the one shown when it was marked, or first shown since. This is checked when the diff is read, so such a change keeps its mark until you open the file.
+
+A mark made in Uncommitted or Branch is also checked against that scope's line counts when the scope is read, and one made in Last commit against the commit's. Other marks take Uncommitted's and Branch's counts when first read there, never the last commit's.
+
+Missed, so the mark stays:
+- a terminal or script edit that leaves git's counts as they were (one line replaced by another in an already changed file), unless the diff is opened as above;
+- the same for new files git gives no counts for (inside a new folder, binary, over 1 MB);
+- terminal or script rewrites outside git, of ignored files, or in repos that are not read. Only their deletion is noticed;
+- a git-only file that is reverted, drops off the list and comes back with the same counts.
+
+## Comments kept
+A comment is saved when you press Comment, and removed when it is added to the composer or deleted. Half-typed text in the box is saved when you click elsewhere, the pane closes or the app closes, not as you type; Session and each repository's git scopes keep their own. Comments belong to the session they were made in, also in the git scopes. A comment keeps its file, line numbers and quoted code as written: it marks a line only while number and text both match, and otherwise is listed as `[not in this diff]` while its file is open (hover for the quote). In a chat with no saved history yet they are kept in memory only.
+
+## What is saved
+In the app's local plugin storage, read when first needed and written only when a mark or comment changes: at most 30 sessions and about 500,000 characters, 500 marks per session, and 300,000 characters of unsent comments per session (past that a new comment is refused). Over the session or size limit the least recently written go first, sessions holding only marks before any with unsent comments. Deleting a session does not delete its record; it ages out.
+
 ## Session
 Every file edited or created by the focused session and by all the work it spawned, anywhere on disk, in or out of git, as a folder tree (temporary files aside, see Settings). Git is read only inside the session folder. By default the files in the session folder are counted. The lists do not say who wrote a file.
 
