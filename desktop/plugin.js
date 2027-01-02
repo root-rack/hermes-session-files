@@ -36,6 +36,8 @@ const MAX_SAVED = 30 // sessions
 const MAX_SAVED_CHARS = 500000
 const MAX_MARKS = 500 // per session
 const MAX_NOTE_CHARS = 300000 // unsent comments per session: past this, adding one is refused
+const HINT = 'Click a line, or drag over line numbers, to comment'
+const NO_ID = 'Comments and viewed marks are off until this chat has an ID.'
 // git's empty tree (SHA-1 and SHA-256 repos): the "before" of a commit that has no parent.
 const EMPTY_TREE = {
   40: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
@@ -273,6 +275,38 @@ export function formatMessage(comments) {
   return `Review comments (${comments.length}):\n\n${blocks.join('\n\n')}`
 }
 
+const shownText = (text, cap) => (text.length > cap ? `${text.slice(0, cap)}…` : text)
+
+/** "local" and no connection are one machine: both are written as none. */
+const unlocal = key => key.replace(/^local\|/, '|')
+
+/** Several saved records of one session as one. */
+function mergeRecords(h, mine, ids = []) {
+  const all = mine.flatMap(r => r.drafts || [])
+  const drafts = Object.values(Object.fromEntries(all.map(draft => [draft.view, draft])))
+  // A view holds one draft: an older one is kept as a comment. Its id comes from its text, as oneLocal
+  // redoes this on every read until something is written.
+  const older = all.filter(draft => !drafts.includes(draft)).map(draft => ({ ...draft, id: hashText(JSON.stringify(draft)) }))
+  return {
+    h, ids: [...new Set([...mine.flatMap(r => r.ids), ...ids])].slice(-50),
+    marks: Object.assign({}, ...mine.map(r => r.marks)), notes: [...mine.flatMap(r => r.notes), ...older], drafts
+  }
+}
+
+/** Records saved under "local" are read as those under no connection, and joined with them. */
+function oneLocal(stored) {
+  if (!stored.some(r => r.h.startsWith('local|'))) return stored
+  const here = item => ({ ...item, view: unlocal(item.view) })
+  let out = []
+  for (const saved of stored) {
+    const record = { ...saved, h: unlocal(saved.h), notes: saved.notes.map(here), ...(saved.drafts && { drafts: saved.drafts.map(here) }) }
+    const twin = other => other.h === record.h && other.ids.some(id => record.ids.includes(id))
+    const twins = out.filter(twin)
+    out = [...out.filter(other => !twin(other)), twins.length ? mergeRecords(record.h, [...twins, record]) : record]
+  }
+  return out
+}
+
 /** A short fingerprint of a diff, to tell that it changed. */
 function hashText(text) {
   let h = 0x811c9dc5
@@ -367,6 +401,7 @@ export function parseResult(content) {
 /** The stored preview as diff text: colours, title and file header dropped. `cut` if it was capped. */
 export function cleanPreview(preview) {
   let cut = false
+  // eslint-disable-next-line no-control-regex -- ESC starts the ANSI colour codes being stripped
   const lines = String(preview || '').replace(/\x1b\[[0-9;]*m/g, '').split('\n')
   const start = lines.findIndex(line => line.startsWith('@@'))
   if (start < 0) return { text: '', cut }
@@ -432,8 +467,12 @@ function recordWrite(ledger, args, result, preview, device, cwd) {
 function recordPatch(ledger, args, result, preview, device, cwd, spilled) {
   if (result ? result.no_change || ((result.error || result.success === false) && !result.diff) : !spilled && !preview) return
   const resolved = (result?.files_modified || []).filter(Boolean)
-  const resolve = (name, only) => resolved.find(p => p === name || p.endsWith(`/${name}`))
-    || (only && (result?.resolved_path || (resolved.length === 1 && resolved[0]))) || (device ? name : joinPath(cwd, name))
+  // The path itself before one that only ends like it: a.js is not src/a.js.
+  const exact = name => (device ? name : joinPath(cwd, name))
+  // Of several ending in the name, the shortest: with no folder to resolve against, a.js is still not src/a.js.
+  const ending = name => resolved.filter(p => p.endsWith(`/${name}`)).sort((a, b) => a.length - b.length)[0]
+  const resolve = (name, only) => resolved.find(p => p === name || p === exact(name)) || ending(name)
+    || (only && (result?.resolved_path || (resolved.length === 1 && resolved[0]))) || exact(name)
   const sections = splitPatch(result?.diff)
 
   if (sections.length) {
@@ -641,9 +680,15 @@ function queued(slot, run) {
   return slot.next
 }
 
-/** Runs `fn` on each item, six at a time. */
-async function sixAtATime(list, fn) {
-  for (let i = 0; i < list.length; i += 6) await Promise.all(list.slice(i, i + 6).map(fn))
+/** Thrown when no one is left to want the rest of a read. */
+const STOPPED = new Error('stopped')
+
+/** Runs `fn` on each item, six at a time. No further six start once `live` says no. */
+async function sixAtATime(list, fn, live) {
+  for (let i = 0; i < list.length; i += 6) {
+    if (!live()) throw STOPPED
+    await Promise.all(list.slice(i, i + 6).map(fn))
+  }
 }
 
 // ── DOM helpers ──────────────────────────────────────────────────────────────
@@ -1105,16 +1150,15 @@ function createController(ctx, host, openPane) {
   // ── Saved: viewed marks and unsent comments, per session ──
   // One record a session, the last written last: { h: connection|profile, ids, marks, notes, drafts },
   // drafts holding at most one half-typed comment per view.
-  // Read on first need, written only when a mark or a comment changes. A chat with no saved history
-  // yet has an id starting "~" and stays in memory.
+  // Read on first need, written only when a mark or a comment changes. A chat with no ID yet has one
+  // starting "~": nothing is marked or commented there.
 
   let cache = null
-  const passing = record => record.ids[0].startsWith('~')
   /** `fresh` reads storage again, so another window's writes are not lost. */
   function records(fresh) {
-    if (!cache || fresh) {
+    if (!cache || (fresh && ctx.storage)) {
       const stored = ctx.storage?.get('sessions', [])
-      cache = [...(Array.isArray(stored) ? stored : []), ...(cache || []).filter(r => !ctx.storage || passing(r))]
+      cache = Array.isArray(stored) ? oneLocal(stored) : []
     }
     return cache
   }
@@ -1123,7 +1167,7 @@ function createController(ctx, host, openPane) {
   const unsent = record => record.notes.length > 0 || Boolean(record.drafts?.length)
 
   function persist(list) {
-    const saved = list.filter(record => !passing(record))
+    const saved = [...list]
     const sizes = new Map(saved.map(record => [record, JSON.stringify(record).length]))
     let size = [...sizes.values()].reduce((a, b) => a + b, 0)
     while (saved.length > 1 && (saved.length > MAX_SAVED || size > MAX_SAVED_CHARS)) {
@@ -1132,7 +1176,7 @@ function createController(ctx, host, openPane) {
       const [out] = saved.splice(Math.max(0, spare), 1)
       size -= sizes.get(out)
     }
-    cache = [...saved, ...list.filter(passing)]
+    cache = saved
     ctx.storage?.set('sessions', saved)
   }
 
@@ -1144,22 +1188,26 @@ function createController(ctx, host, openPane) {
     persist(Object.keys(record.marks).length || unsent(record) ? [...rest, record] : rest)
   }
 
-  /** One session under several ids (compaction, or a chat just saved): its records become one. */
-  function link(h, all) {
-    const ids = all.filter(id => !id.startsWith('~'))
-    const hit = record => record.h === h && record.ids.some(id => all.includes(id))
+  /** One session under several ids (compaction): its records become one. */
+  function link(h, ids) {
+    const hit = record => record.h === h && record.ids.some(id => ids.includes(id))
     const found = records().filter(hit)
     if (!found.length || (found.length === 1 && ids.every(id => found[0].ids.includes(id)))) return
     const list = records(true), mine = list.filter(hit)
     if (!mine.length) return
-    persist([...list.filter(r => !hit(r)), {
-      h, ids: [...new Set([...mine.flatMap(r => r.ids).filter(id => !id.startsWith('~')), ...ids])].slice(-50),
-      marks: Object.assign({}, ...mine.map(r => r.marks)), notes: mine.flatMap(r => r.notes),
-      drafts: Object.values(Object.fromEntries(mine.flatMap(r => r.drafts || []).map(draft => [draft.view, draft])))
-    }])
+    persist([...list.filter(r => !hit(r)), mergeRecords(h, mine, ids)])
   }
 
   const seen = (s, path) => Object.hasOwn(find(s)?.marks || {}, path)
+
+  /** A file found deleted is no longer viewed. */
+  function unmark(s, paths) {
+    const marks = find(s)?.marks
+    const due = marks ? paths.filter(path => Object.hasOwn(marks, path)) : []
+    if (!due.length) return
+    change(s, record => { for (const path of due) delete record.marks[path] })
+    marksChanged()
+  }
 
   /** Both lists show the marks as they now are. Asks nothing. */
   function marksChanged() {
@@ -1192,12 +1240,15 @@ function createController(ctx, host, openPane) {
     marksChanged()
   }
 
+  /** Whether the shown review has somewhere to keep marks and comments. */
+  const keeps = () => Boolean(state.context && !state.context.session.id.startsWith('~'))
+
   const markable = () => state.files.filter(file => !file.path.endsWith('/'))
 
   function renderSeeAll() {
     if (!ui) return
     const c = state.context
-    const paths = c ? markable().map(file => markPath(c, file.path)) : []
+    const paths = keeps() ? markable().map(file => markPath(c, file.path)) : []
     ui.all.hidden = !paths.length
     if (!paths.length) return
     const { pressed, full } = seenAll(c.session, paths)
@@ -1321,7 +1372,7 @@ function createController(ctx, host, openPane) {
 
   // ── Session history ──
 
-  const hostKey = route => `${route.connectionId || ''}|${route.profile || ''}`
+  const hostKey = route => unlocal(`${route.connectionId || ''}|${route.profile || ''}`)
 
   function history(route, id) {
     const key = `${hostKey(route)}|${id}`
@@ -1415,6 +1466,7 @@ function createController(ctx, host, openPane) {
       agent = { key, id, route, label, delegates: new Map(), shared: new Set(), dirty: false, done: false, readDone: false, cwd: null, dirs: new Set() }
       tree.agents.set(key, agent)
     }
+    agent.route = route // the window's connection may have changed since
     return agent
   }
 
@@ -1576,7 +1628,7 @@ function createController(ctx, host, openPane) {
   }
 
   /** Every agent reachable from the focused session, with its transcript read as far as needed. */
-  async function walk(tree, f, entry, cwd, force) {
+  async function walk(tree, f, entry, cwd, force, live) {
     const problems = []
     let scan = force || tree.stale
     tree.stale = false
@@ -1595,7 +1647,8 @@ function createController(ctx, host, openPane) {
     while (queue.length) {
       const due = queue.filter(agent => !read.has(agent) && (!agent.entry?.loaded || agent.dirty || (force && !agent.readDone)))
       for (const agent of due) { read.add(agent); failed.set(agent, []) }
-      await sixAtATime(due, agent => readAgent(agent, failed.get(agent)))
+      await sixAtATime(due, agent => readAgent(agent, failed.get(agent)), live)
+        .catch(error => { tree.stale ||= scan; throw error })
       const agent = queue.shift()
       problems.push(...failed.get(agent) || []) // in walk order, not in the order the replies came
       reached.push(agent)
@@ -1661,8 +1714,10 @@ function createController(ctx, host, openPane) {
    * from HEAD as of the session's first message. A repo read before whose folder is gone is named
    * until `dismiss` or its return.
    */
-  async function sinceStart(route, entry, cwd, since, dirs, dismiss) {
+  async function sinceStart(route, entry, cwd, since, dirs, dismiss, live) {
     if (!Number.isFinite(since)) return { repos: [], unread: [], problems: [], home: cwd }
+    // With no folder to keep to, any folder a command named would pass for the session's.
+    if (!cwd) return { repos: [], unread: [], problems: ['Git information is unavailable: the session folder is unknown.'], home: '' }
     const at = new Date(since * 1000).toISOString()
     const roots = new Set(), problems = [], lost = [] // lost: folders gone, which do not hide the totals
     const rootOf = async dir => {
@@ -1680,6 +1735,7 @@ function createController(ctx, host, openPane) {
     if (top) roots.add(top)
     const look = [...dirs].filter(dir => dir !== cwd && inside(dir) && !leftOut(`${dir}/`, cwd))
     for (let i = 0; i < look.length; i += 6) {
+      if (!live()) throw STOPPED
       for (const root of await Promise.all(look.slice(i, i + 6).map(rootOf))) if (root && inside(root)) roots.add(root)
     }
     for (const root of entry.known) if (inside(root)) roots.add(root)
@@ -1716,13 +1772,15 @@ function createController(ctx, host, openPane) {
     return { repos, unread, problems: [...problems, ...lost], lost: lost.length, home }
   }
 
+  const notFound = error => /\b404: .*File not found(?! on)/.test(why(error))
+
   /** True if the path is not on disk, false if it is, null if that cannot be told. */
   const gone = async (route, path) => {
     try {
       await api(route, query('/api/fs/stat', { path }))
       return false
     } catch (error) {
-      return /\b404: .*File not found(?! on)/.test(why(error)) || null
+      return notFound(error) || null
     }
   }
 
@@ -1731,7 +1789,7 @@ function createController(ctx, host, openPane) {
    * `tree.gone` until asked again: one stat each. git's own files are asked about by the two
    * checks below, so none is asked twice. `edited` dates each answer: a later edit outdates it.
    */
-  async function markGone(route, tree, files, cwd, edited) {
+  async function markGone(route, tree, files, cwd, edited, live) {
     const roots = [...tree.repos.map(repo => repo.root), ...tree.unread]
     // The repo a path is in is the deepest one holding it.
     const unread = path => tree.unread.includes(roots.filter(root => under(path, root)).sort((a, b) => b.length - a.length)[0])
@@ -1744,20 +1802,26 @@ function createController(ctx, host, openPane) {
     await sixAtATime(maybe, async ({ at }) => {
       const missing = await gone(route, at)
       if (missing !== null) tree.gone.set(at, { missing, upTo: edited.get(at) || 0 })
-    })
+    }, live)
   }
 
   /**
    * A file that is gone and was created in this session is left out, counts and all; one that was
    * there before, or may have been, is D. An edit recorded since the look outdates the answer.
    */
-  function withoutGone(entries, found = new Map()) {
+  function withoutGone(entries, found = new Map(), dropped = []) {
     return entries.flatMap(entry => {
       const answer = entry.record && !entry.git && !entry.device && found.get(entry.at)
       const ops = entry.record?.ops
       if (!answer || ops[ops.length - 1].at > answer.upTo) return [entry]
       const created = ops[0].created === true
-      if (answer.missing) return created ? [] : [{ ...entry, isNew: false, deleted: true, status: 'D' }]
+      if (answer.missing) {
+        if (!created) return [{ ...entry, isNew: false, deleted: true, status: 'D' }]
+        // Its mark is cleared once a look: one made since is of a file that has come back.
+        if (!answer.dropped) dropped.push(entry.path)
+        answer.dropped = true
+        return []
+      }
       // Recorded as deleted, and back on disk.
       return [created && entry.deleted ? { ...entry, isNew: true, deleted: false, status: 'A' } : entry]
     })
@@ -1768,7 +1832,7 @@ function createController(ctx, host, openPane) {
    * the base is new; one that adds none and is not on disk is deleted. Asked once per git answer,
    * and only when the marks can be seen.
    */
-  async function markCommitted(route, repos, edited) {
+  async function markCommitted(route, repos, edited, live) {
     for (const repo of repos) {
       if (repo.marked) continue
       repo.marked = true
@@ -1783,7 +1847,7 @@ function createController(ctx, host, openPane) {
         } catch {
           repo.marked = false // stays "edited" and is asked again
         }
-      })
+      }, live).catch(error => { repo.marked = false; throw error })
       if (repo.marked) repo.checked = true
     }
   }
@@ -1794,13 +1858,14 @@ function createController(ctx, host, openPane) {
    * on a new path. One found newer than the session is not asked about again; one found older is
    * asked again when its line counts change, or after `entry.old` is cleared.
    */
-  async function markOlder(route, entry, repos, since) {
+  async function markOlder(route, entry, repos, since, edited, live) {
     entry.newer ||= new Set()
     const was = entry.old, old = entry.old = new Map() // rebuilt, so a file that left git's list is forgotten
     const counts = file => `${file.added}:${file.removed}`
     const maybe = repos.flatMap(repo => repo.files.filter(file => file.status === 'M' && file.removed)
       .map(file => ({ file, path: `${repo.root}/${file.path}` })))
-      .filter(({ path }) => !TEMPORARY.test(path) && !HERMES_STORE.test(path)).slice(0, MAX_NEW_CHECKS)
+      // A recorded edit keeps a file counted whatever its age.
+      .filter(({ path }) => !edited.has(path) && !TEMPORARY.test(path) && !HERMES_STORE.test(path)).slice(0, MAX_NEW_CHECKS)
       .filter(({ file, path }) => {
         if (was?.get(path) !== counts(file)) return !entry.newer.has(path)
         old.set(path, counts(file))
@@ -1812,10 +1877,11 @@ function createController(ctx, host, openPane) {
         file.older = (await api(route, query('/api/fs/stat', { path }))).mtimeMs < since * 1000
         if (file.older) old.set(path, counts(file))
         else entry.newer.add(path)
-      } catch {
-        // Unknown: it stays counted.
+      } catch (error) {
+        // Deleted: said here, so markCommitted does not ask again. Otherwise unknown: it stays counted.
+        if (!file.added && notFound(error)) file.status = 'D'
       }
-    })
+    }, live)
   }
 
   // ── Every file ──
@@ -1863,7 +1929,7 @@ function createController(ctx, host, openPane) {
   }
 
   /** Every file of the session: what agents recorded, and what only git reports. */
-  function listEntries(files, repos, cwd, home, found) {
+  function listEntries(files, repos, cwd, home, found, dropped) {
     const git = gitMap(repos)
     let entries = [...files.values()].map(file => ({
       path: file.key, device: file.device, record: file,
@@ -1879,7 +1945,7 @@ function createController(ctx, host, openPane) {
       })))
     }
     for (const entry of entries) entry.at = entry.record?.path ?? entry.path
-    entries = withoutGone(entries, found)
+    entries = withoutGone(entries, found, dropped)
     for (const entry of entries) Object.assign(entry, groupOf(entry, cwd, home))
     return entries.filter(entry => !leftOut(entry.at, cwd))
   }
@@ -1887,7 +1953,8 @@ function createController(ctx, host, openPane) {
   function modelOf(walked, cwd, tree, session, home = cwd) {
     const { repos = [], gitProblems = [], lost = 0, gitRead, gone: found } = tree
     const files = mergeFiles(walked.agents)
-    const entries = listEntries(files, repos, cwd, home, found)
+    const dropped = []
+    const entries = listEntries(files, repos, cwd, home, found, dropped)
     // Before git has answered, or with anything unread, files are missing: then there is no total.
     // A folder that is gone has nothing left to read: the total stays, marked as leaving it out.
     let totals = gitRead && !walked.problems.length && gitProblems.length === lost ? totalsOf(entries) : null
@@ -1914,6 +1981,7 @@ function createController(ctx, host, openPane) {
       byPath ||= new Map(entries.map(e => [e.path, e]))
       return byPath.has(path) ? sigOf(byPath.get(path)) : undefined
     }
+    unmark(session, dropped)
     verify(session, entries, e => e.path, sigOf)
     return { entries, items, problems, unlisted, totals, session, sig, text: JSON.stringify([items, totals]) }
   }
@@ -1922,13 +1990,20 @@ function createController(ctx, host, openPane) {
    * Walks the focused session and all it spawned and brings the tree's git answer up to date.
    * `partial` gets the walk before git is asked again.
    */
-  async function gather(tree, f, cwd, entry, { force, dismiss, turn, partial }) {
+  async function gather(tree, f, cwd, entry, { force, dismiss, turn, partial, live }) {
+    const before = tree.turn
     const turnEnded = tree.turn !== turn, firstPass = tree.turn < 0
     tree.turn = turn
     const { forget } = entry
     if (forget) entry.known.clear()
     entry.forget = false
-    const walked = await walk(tree, f, entry, cwd, force)
+    // Cut short: the turn and the forgetting are still owed, as is the step that was cut.
+    const owed = error => {
+      tree.turn = before
+      entry.forget ||= forget
+      throw error
+    }
+    const walked = await walk(tree, f, entry, cwd, force, live).catch(owed)
     const dirs = new Set([cwd])
     for (const agent of walked.agents) {
       const { ledger } = agent.entry
@@ -1952,7 +2027,7 @@ function createController(ctx, host, openPane) {
     }
     const since = Number.isFinite(entry.ledger.since) ? entry.ledger.since : Math.min(...walked.agents.map(a => a.entry.ledger.since))
     const readGit = async () => {
-      const git = await sinceStart(f.route, entry, cwd, since, dirs, dismiss)
+      const git = await sinceStart(f.route, entry, cwd, since, dirs, dismiss, live)
       tree.gitSeen = git.problems.some(p => p.startsWith('Could not')) ? '' : seen // a failed read is retried
       if (force) entry.old = null // Refresh or opening the list: ask every age again
       for (const { root, files } of git.repos) for (const file of files) file.upTo = edited.get(`${root}/${file.path}`) || 0
@@ -1970,18 +2045,21 @@ function createController(ctx, host, openPane) {
       partial(walked)
       tree.gitStale = false
       await readGit()
-      await markOlder(f.route, entry, tree.repos, since)
+        .then(() => markOlder(f.route, entry, tree.repos, since, edited, live))
+        .catch(error => { tree.gitStale = true; owed(error) })
     }
-    if (force || listOpen || wantsPane()) await markCommitted(f.route, tree.repos, edited)
+    if (force || listOpen || wantsPane()) await markCommitted(f.route, tree.repos, edited, live).catch(owed)
     // The disk is looked at when the list is opened or refreshed, when the pane first shows the
     // session, and when a turn that wrote or ran something ends.
     const work = walked.agents.reduce((n, agent) => n + agent.entry.ledger.ran.size + agent.entry.ledger.seen.size, 0)
     if (firstPass) tree.work = work
     if (force || (turnEnded && work !== tree.work) || (wantsPane() && !tree.looked)) {
+      const looked = tree.work
       tree.looked = true
       tree.work = work
       partial(walked, true) // the git answer does not wait for the disk
-      await markGone(f.route, tree, mergeFiles(walked.agents), cwd, edited)
+      await markGone(f.route, tree, mergeFiles(walked.agents), cwd, edited, live)
+        .catch(error => { tree.looked = false; tree.work = looked; owed(error) })
     }
     return walked
   }
@@ -2132,12 +2210,12 @@ function createController(ctx, host, openPane) {
   }
 
   /** The list calls every file "M". A new one removes no lines and has no path in the parent. */
-  async function markNew(c, files) {
+  async function markNew(c, files, live) {
     const added = new Set(c.first ? files : [])
     const maybe = c.first ? [] : files.filter(file => !file.removed).slice(0, MAX_NEW_CHECKS)
     await sixAtATime(maybe, async file => {
       if (!await exists(c.route, c.root, `${c.sha}~1:${file.path}`)) added.add(file)
-    })
+    }, live)
     return files.map(file => (added.has(file) ? { ...file, status: 'A', isNew: true } : file))
   }
 
@@ -2169,12 +2247,7 @@ function createController(ctx, host, openPane) {
       if (seq !== listSeq) return
       if (!root) return fail(seq, `Not a git repository: ${cwd}`)
       const session = { h: hostKey(f.route), id: f.stored || `~${f.sid || ''}` }
-      if (f.stored && f.sid) {
-        // A chat just saved: its half-typed comment must be in the record that is joined.
-        if (state.pending?.session.id === `~${f.sid}`) saveDraft()
-        link(session.h, [f.stored, `~${f.sid}`])
-      }
-      const key = `${f.route.connectionId || ''}|${root}`
+      const key = unlocal(`${f.route.connectionId || ''}|${root}`)
       const commit = scope === 'lastCommit' ? await headCommit(f.route, root) : null
       if (seq !== listSeq) return
       const base = commit ? commit.base : null
@@ -2201,7 +2274,7 @@ function createController(ctx, host, openPane) {
         if (seq !== listSeq) return
       }
       if (commit) {
-        files = await markNew(state.context, files)
+        files = await markNew(state.context, files, () => seq === listSeq && isVisible())
         if (seq !== listSeq) return
       }
       state.files = files
@@ -2214,6 +2287,10 @@ function createController(ctx, host, openPane) {
       renderAll()
       if (state.open) await loadDiff()
     } catch (error) {
+      if (error === STOPPED) { // hidden or left: read again when shown
+        if (seq === listSeq) stale = true
+        return
+      }
       fail(seq, `Could not read the repository: ${error?.message || error}`)
     }
   }
@@ -2229,7 +2306,7 @@ function createController(ctx, host, openPane) {
   }
 
   function baseNote() {
-    const { scope, base, sha, first } = state.context || {}
+    const { scope, sha, first } = state.context || {}
     if (scope === 'lastCommit') {
       const id = sha.slice(0, 7)
       if (first) return `Commit ${id} has no parent here (first commit, or a shallow clone): every file is new.`
@@ -2354,6 +2431,10 @@ function createController(ctx, host, openPane) {
   /** The selection is final: show the editor for it. Focusing it would drop highlighted text. */
   function propose(focus = true) {
     restoreDraft() // first: text typed in another view is put away, never carried to these lines
+    if (!keeps()) {
+      state.sel = null
+      return ui.diff.repaint()
+    }
     const picked = pickLines(state.diff.lines, state.sel)
     const edit = picked[0]?.l.e
     const where = edit === 'git' ? 'git since session start, ' : edit ? `edit ${edit}, ` : ''
@@ -2364,7 +2445,7 @@ function createController(ctx, host, openPane) {
       file: state.open,
       scope: [SCOPES.find(s => s[0] === state.context.scope)[1], state.context.sha?.slice(0, 7)].filter(Boolean).join(' '),
       label: where + rangeLabel(picked, state.sel.side),
-      quote: picked.map(p => `${p.l.t}${p.l.s}`),
+      quote: picked.map(p => `${p.l.t}${shownText(p.l.s, state.diff.cap)}`), // only what could be seen
       marks: picked.map(p => markOf(p.l))
     }
     ui.diff.repaint()
@@ -2372,10 +2453,15 @@ function createController(ctx, host, openPane) {
     if (focus) ui.input.focus()
   }
 
-  // With the text: a comment never marks a line that now says something else.
-  const markOf = line => `${line.t}:${line.o}:${line.n}:${line.e || 1}:${line.s}`
+  // With the text: a comment never marks a line that now says something else. A long line, which may
+  // be shown cut, goes in as a fingerprint of all of it, so what was not seen is not saved.
+  const markText = s => (s.length > SHOWN_CHARS ? `#${hashText(s)}` : s)
+  const markOf = line => `${line.t}:${line.o}:${line.n}:${line.e || 1}:${markText(line.s)}`
+  // Older comments saved a long line in full.
+  const asMarked = mark => (mark.length > SHOWN_CHARS ? mark.replace(/^((?:[^:]*:){4})(.*)$/s, (_, at, s) => at + markText(s)) : mark)
 
   /** What is saved of the comment being made. */
+  // eslint-disable-next-line no-unused-vars -- named only to leave them out of what is saved
   const savedForm = ({ key, session, ...comment }, note) => ({ ...comment, note })
   const tooMuch = (session, comment) => {
     const record = find(session)
@@ -2410,13 +2496,17 @@ function createController(ctx, host, openPane) {
     change(session, record => setDraft(record, view, draft))
   }
 
+  /** A repo's key is shared by its sessions and profiles; the Session scope's is the session itself. */
+  const belongs = (pending, c) => pending.key === c.key && pending.session.h === c.session.h
+    && (c.scope === 'session' || pending.session.id === c.session.id)
+
   /** The box holds this view's half-typed comment only: another's is saved, and this one's put back. */
   function restoreDraft() {
     const c = state.context
     if (!c) return
     const held = state.pending
     if (held) {
-      if (held.key === c.key && (c.scope === 'session' || held.session.id === c.session.id)) return
+      if (belongs(held, c)) return
       saveDraft()
       state.pending = null
       ui.input.value = ''
@@ -2463,11 +2553,17 @@ function createController(ctx, host, openPane) {
     const insert = host.composer?.insertText
     if (!list.length || !insert || state.sending) return
     const { session } = state.context
+    // The review of the last session stays up while the next one loads.
+    const f = focused()
+    if (!f.route || session.h !== hostKey(f.route) || session.id !== (f.stored || `~${f.sid || ''}`)) {
+      state.note = 'These comments are from another session. Comments kept.'
+      return renderStatus()
+    }
     state.sending = true
     renderComments()
-    let ok = false
+    let ok
     try {
-      ok = await host.composer.insertText(focused().target, formatMessage(list))
+      ok = await host.composer.insertText(f.target, formatMessage(list))
     } catch {
       ok = false
     }
@@ -2565,7 +2661,7 @@ function createController(ctx, host, openPane) {
         countCells(file).forEach(([cls, text], i) => changed.append(...(i === 1 ? [' '] : []), el('span', cls, text)))
       }
       row.append(el('span', 'hd-mark', mark), el('span', '', file.name), changed)
-      if (state.context && !file.path.endsWith('/')) {
+      if (keeps() && !file.path.endsWith('/')) {
         const viewed = seen(state.context.session, markPath(state.context, file.path))
         const label = seeLabel(viewed)
         const see = el('button', 'hd-see')
@@ -2595,7 +2691,8 @@ function createController(ctx, host, openPane) {
     if (toTop) ui.diff.box.scrollTop = 0
     if (toTop || state.wrap) { ui.x.scrollLeft = 0; ui.diff.box.style.setProperty('--hd-x', '0px') }
 
-    const marked = new Set(bucket().filter(c => c.file === state.open).flatMap(c => c.marks))
+    const marked = new Set(bucket().filter(c => c.file === state.open).flatMap(c => c.marks).map(asMarked))
+    const isMarked = line => marked.size > 0 && marked.has(markOf(line)) // a long line is hashed only if one is
     const inSelection = (i, side) => {
       const s = state.sel
       if (!s || i < Math.min(s.a, s.b) || i > Math.max(s.a, s.b) || lines[i].t === '@') return false
@@ -2611,10 +2708,9 @@ function createController(ctx, host, openPane) {
       if (i >= 0) { node.dataset.i = i; node.dataset.side = side || '' }
       return node
     }
-    const shownText = text => (text.length > d.cap ? `${text.slice(0, d.cap)}…` : text)
     const code = text => {
       const cell = el('span', 'hd-code')
-      cell.append(el('span', '', shownText(text)))
+      cell.append(el('span', '', shownText(text, d.cap)))
       return cell
     }
     const tint = t => (t === '+' ? ' hd-add' : t === '-' ? ' hd-del' : '')
@@ -2627,7 +2723,7 @@ function createController(ctx, host, openPane) {
     const unified = i => {
       const line = lines[i]
       if (line.t === '@') return hunk(line)
-      const row = el('div', `hd-row${tint(line.t)}${selected(i - 1, i, i + 1, null)}${marked.has(markOf(line)) ? ' hd-marked' : ''}`)
+      const row = el('div', `hd-row${tint(line.t)}${selected(i - 1, i, i + 1, null)}${isMarked(line) ? ' hd-marked' : ''}`)
       // The diff marker gets its own column, so it never runs into a line that starts with - or +.
       row.append(number(i, line.o, null), number(i, line.n, null), el('span', 'hd-sign', line.t), code(line.s))
       return row
@@ -2636,7 +2732,7 @@ function createController(ctx, host, openPane) {
       const i = rows[k][column], line = lines[i]
       const cell = el('div', 'hd-row hd-code')
       if (!line) return cell
-      cell.className += `${tint(line.t)}${selected(rows[k - 1]?.[column] ?? -1, i, rows[k + 1]?.[column] ?? -1, side)}${marked.has(markOf(line)) ? ' hd-marked' : ''}`
+      cell.className += `${tint(line.t)}${selected(rows[k - 1]?.[column] ?? -1, i, rows[k + 1]?.[column] ?? -1, side)}${isMarked(line) ? ' hd-marked' : ''}`
       cell.dataset.half = side
       cell.append(number(i, side === 'old' ? line.o : line.n, side), el('span', 'hd-sign', line.t), code(line.s))
       return cell
@@ -2655,7 +2751,7 @@ function createController(ctx, host, openPane) {
     const heights = (width, ch) => {
       const fit = px => Math.max(1, Math.floor(px / ch))
       const full = fit(width), one = fit(width - 14 * ch), half = fit(width / 2 - 8.5 * ch)
-      const high = (i, columns) => (i < 0 ? 1 : Math.max(1, Math.ceil(textColumns(shownText(lines[i].s)) / columns))) * ROW
+      const high = (i, columns) => (i < 0 ? 1 : Math.max(1, Math.ceil(textColumns(shownText(lines[i].s, d.cap)) / columns))) * ROW
       if (!state.split) return i => high(i, lines[i].t === '@' ? full : one)
       return i => {
         const [l, r] = rows[i]
@@ -2669,9 +2765,11 @@ function createController(ctx, host, openPane) {
     else renderHint()
   }
 
-  /** Says how to comment, while there are lines to pick and no editor open. */
+  /** Says how to comment, while there are lines to pick and no editor open, or why it cannot be done. */
   function renderHint() {
-    ui.hint.hidden = !ui.editor.hidden || !state.diff?.lines.some(line => line.t !== '@')
+    const off = Boolean(state.context) && !keeps()
+    ui.hint.textContent = off ? NO_ID : HINT
+    ui.hint.hidden = !off && (!ui.editor.hidden || !state.diff?.lines.some(line => line.t !== '@'))
   }
 
   function renderComments() {
@@ -2679,9 +2777,7 @@ function createController(ctx, host, openPane) {
     restoreDraft()
     const c = state.context
     const list = bucket()
-    // A repo's key is shared by its sessions; the Session scope's is the session itself.
-    const pending = state.pending && c && state.pending.key === c.key
-      && (c.scope === 'session' || state.pending.session.id === c.session.id) ? state.pending : null
+    const pending = state.pending && c && belongs(state.pending, c) ? state.pending : null
     ui.editor.hidden = !pending
     ui.editorLabel.textContent = pending ? `${pending.file}, ${pending.label}` : ''
     const d = state.diff
@@ -2694,7 +2790,7 @@ function createController(ctx, host, openPane) {
         renderComments()
       })
       remove.setAttribute('aria-label', 'Delete comment')
-      const moved = shown && comment.file === state.open && !comment.marks.every(mark => shown.has(mark))
+      const moved = shown && comment.file === state.open && !comment.marks.every(mark => shown.has(asMarked(mark)))
       const text = el('span', '', `${moved ? '[not in this diff] ' : ''}${comment.file}, ${comment.label}: ${comment.note}`)
       text.title = comment.quote.join('\n')
       row.append(text, remove)
@@ -2783,6 +2879,8 @@ function createController(ctx, host, openPane) {
   async function pass(f, run) {
     const started = epoch, turn = turns, force = Boolean(run.force), dismiss = Boolean(run.dismiss)
     run.force = run.dismiss = false
+    // Still the shown session, in a window that is seen, with a button or pane to show it.
+    const live = () => started === epoch && document.visibilityState !== 'hidden' && (watchers.size > 0 || wantsPane())
     try {
       const cwd = await focusedCwd(f)
       if (started !== epoch) return
@@ -2792,7 +2890,7 @@ function createController(ctx, host, openPane) {
       const entry = own ? await sync(f.route, f.stored, cwd).catch(error => { run.own = true; throw error }) : kept
       if (started !== epoch) return
       const session = { h: hostKey(f.route), id: f.stored }
-      link(session.h, [f.stored, ...entry.ledger.segments, ...(f.sid ? [`~${f.sid}`] : [])])
+      link(session.h, [f.stored, ...entry.ledger.segments])
       const tree = treeFor(entry.comments || entry.key)
       const show = async (walked, last, listOnly) => {
         if (started !== epoch) return
@@ -2802,8 +2900,14 @@ function createController(ctx, host, openPane) {
         const stamp = [tree.reads, ...walked.agents.map(a => a.entry.ledger.ran.size + a.entry.ledger.seen.size)]
         if (wantsPane() && !listOnly) await paint(f, cwd, entry, model, last, stamp)
       }
-      await show(await gather(tree, f, cwd, entry, { force, dismiss, turn, partial: (walked, listOnly) => void show(walked, false, listOnly) }), true)
+      await show(await gather(tree, f, cwd, entry, { force, dismiss, turn, live, partial: (walked, listOnly) => void show(walked, false, listOnly) }), true)
     } catch (error) {
+      if (error === STOPPED) { // asked again by the next look at this session
+        run.force ||= force
+        run.dismiss ||= dismiss
+        if (started === epoch) missed = stale = true
+        return
+      }
       // Unreadable: the button keeps its last list and the next event tries again.
       if (started === epoch && wantsPane()) fail(listSeq, `Could not read the session: ${error?.message || error}`)
     } finally {
@@ -2818,6 +2922,7 @@ function createController(ctx, host, openPane) {
       epoch++
       watchKey = null
       state.files = []
+      state.sig = null // holds the last model, and with it the ledgers' entries
       for (const map of [trees, histories, boards, runs, revisions, counts]) map.clear()
     })
   }
@@ -2837,6 +2942,7 @@ function createController(ctx, host, openPane) {
     return () => {
       if (!watchers.delete(fn) || watchers.size) return
       unwatch()
+      unwatch = null
       summary = null
       release()
     }
@@ -2954,7 +3060,7 @@ function createController(ctx, host, openPane) {
     const list = el('div')
     const editor = el('div', 'hd-editor')
     editor.hidden = true
-    const hint = el('div', 'hd-note hd-hint', 'Click a line, or drag over line numbers, to comment')
+    const hint = el('div', 'hd-note hd-hint', HINT)
     hint.hidden = true
     const editorLabel = el('div', 'hd-note')
     const input = el('textarea')
