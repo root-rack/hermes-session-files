@@ -37,6 +37,10 @@ const MAX_SAVED_CHARS = 500000
 const MAX_MARKS = 500 // per session
 const MAX_NOTE_CHARS = 300000 // unsent comments per session: past this, adding one is refused
 const HINT = 'Click a line, or drag over line numbers, to comment'
+const MARKDOWN = /\.(md|markdown|mdx)$/i
+// YAML front matter would draw as a rule and a heading: show it as the block it is.
+const previewText = lines => lines.filter(line => line.t !== '@').map(line => line.s).join('\n')
+  .replace(/^---\r?\n([\s\S]*?)\r?\n---(?=\r?\n|$)/, '```yaml\n$1\n```')
 const NO_ID = 'Comments and viewed marks are off until this chat has an ID.'
 // git's empty tree (SHA-1 and SHA-256 repos): the "before" of a commit that has no parent.
 const EMPTY_TREE = {
@@ -196,6 +200,9 @@ span.hd-code>span{display:inline-block;transform:translateX(var(--hd-x));tab-siz
 .hd-item{display:flex;gap:6px;align-items:baseline;padding:1px 0}
 .hd-item span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hd [hidden]{display:none}
+.hd.hd-previewing{height:auto}
+.hd.hd-previewing>.hd-files{flex:0 0 auto;max-height:28vh}
+.hd.hd-previewing>.hd-diff,.hd.hd-previewing>.hd-x,.hd.hd-previewing>.hd-hint,.hd.hd-previewing>.hd-comments{display:none}
 ${TREE_CSS}`
 
 // ── Diff model ───────────────────────────────────────────────────────────────
@@ -1137,7 +1144,7 @@ function createController(ctx, host, openPane) {
     scope: SCOPES.some(s => s[0] === prefs.tab) ? prefs.tab : 'session',
     split: prefs.split === true,
     wrap: prefs.wrap === true,
-    context: null, files: [], open: null, text: null, diff: null, whole: false,
+    context: null, files: [], open: null, text: null, diff: null, failed: false, whole: false, preview: false,
     sel: null, pending: null, draft: '', note: '', sending: false,
     openGroups: new Set(), // groups opened in the pane
     viewed: new Set(), // files opened: only then does one under "Other changes" show its counts
@@ -1298,7 +1305,7 @@ function createController(ctx, host, openPane) {
   const markPath = (c, path) => (c.scope === 'session' ? path : `${c.root}/${path}`)
   // A git-only new file is read as its own text until committed, then as git's diff: two keys.
   const diffKey = (c, file) => (c.scope === 'session'
-    ? `h${state.whole ? 'w' : ''}${file.git ? 'g' : ''}${!file.record && file.isNew && file.status === '?' ? 't' : ''}`
+    ? `h${state.whole && !file.isNew ? 'w' : ''}${file.git ? 'g' : ''}${!file.record && file.isNew && file.status === '?' ? 't' : ''}`
     : `h${SCOPE_KEY[c.scope]}`)
   /** A listed file's counts for a mark. 0:0 on an untracked file means git did not count it. */
   const scopeSig = (scope, file) => (file.status === '?' && !file.added && !file.removed ? {} : { [SCOPE_KEY[scope]]: countsOf(file) })
@@ -2115,7 +2122,7 @@ function createController(ctx, host, openPane) {
   }
 
   async function sessionDiff(c, file) {
-    if (state.whole && !file.isNew && !file.deleted && file.status !== 'D') {
+    if (state.whole && !file.isNew && canWhole(c, file)) {
       if (file.record?.device) return { lines: [], blank: `On ${file.record.device}, another machine: its content cannot be read.` }
       return { lines: [], ...await currentContent(c, file.path, file.record?.owner, ' ') }
     }
@@ -2168,7 +2175,8 @@ function createController(ctx, host, openPane) {
       if (!partial) verifyDiff(c, file, text)
       if (text === state.text) return
       state.text = text
-      state.diff = { lines, blank, binary: false, cap: NEW_SHOWN_CHARS, max: lines.reduce((max, l) => Math.max(max, Math.min(l.s.length, NEW_SHOWN_CHARS)), 0) }
+      const plain = state.whole && !partial && canWhole(c, file)
+      state.diff = { lines, blank, plain, binary: false, cap: NEW_SHOWN_CHARS, max: lines.reduce((max, l) => Math.max(max, Math.min(l.s.length, NEW_SHOWN_CHARS)), 0) }
       state.sel = null
       renderDiff(false)
     } catch (error) {
@@ -2178,6 +2186,7 @@ function createController(ctx, host, openPane) {
 
   function diffFailed(file, error) {
     resetDiff()
+    state.failed = true
     state.note = `Could not read ${file.path}: ${error?.message || error}`
     renderStatus()
     renderDiff(false)
@@ -2256,7 +2265,7 @@ function createController(ctx, host, openPane) {
         resetDiff()
         state.files = []
       }
-      state.context = { key, view: key, session, root, cwd, route: f.route, scope, base, sha: commit?.sha, first: commit?.first }
+      state.context = { key, view: key, session, root, cwd, route: f.route, stored: f.stored, scope, base, sha: commit?.sha, first: commit?.first }
       if (scope === 'lastCommit' && !commit) return fail(seq, 'No commits yet.', true)
       const list = await api(f.route, query('/api/git/review/list', { path: root, scope: apiScope(scope), ...(base ? { base } : {}) }))
       if (seq !== listSeq) return
@@ -2322,6 +2331,7 @@ function createController(ctx, host, openPane) {
   function resetDiff() {
     diffSeq++
     state.text = state.diff = state.sel = null
+    state.failed = false
   }
 
   async function loadDiff() {
@@ -2336,6 +2346,19 @@ function createController(ctx, host, openPane) {
       ? { path: c.root, file: file.path }
       : { path: c.root, file: file.path, scope: apiScope(c.scope), ...(c.base ? { base: c.base } : {}) }
     try {
+      if (state.whole && !isAdded(file) && canWhole(c, file)) {
+        const content = await currentContent(c, `${c.root}/${file.path}`)
+        if (seq !== diffSeq) return
+        // Not a diff: a viewed mark neither takes it nor is checked against it.
+        state.partial = true
+        const text = JSON.stringify(content)
+        if (text === state.text) return
+        state.text = text
+        const lines = content.lines || []
+        state.diff = { lines, blank: content.blank || '', plain: true, binary: false, cap: NEW_SHOWN_CHARS, max: lines.reduce((max, l) => Math.max(max, Math.min(l.s.length, NEW_SHOWN_CHARS)), 0) }
+        state.sel = null
+        return renderDiff(false)
+      }
       // The host sends a diff whole, so size is checked before it is asked for.
       const lines = file.added + file.removed
       if (lines > MAX_CHANGED_LINES) return showNote(`Too large to show (${lines} changed lines).`)
@@ -2357,6 +2380,8 @@ function createController(ctx, host, openPane) {
       if (file.isNew && text) state.diff.blank = 'Empty file.'
       // git gives an all-add diff: no text at all means it skipped the file, a header alone is empty.
       if (untracked) state.diff.blank = text ? 'Empty file.' : 'Nothing to show. Git may be ignoring this file.'
+      // A new file's diff already holds all of it: the same lines, drawn without the diff marks.
+      state.diff.plain = state.whole && canWhole(c, file)
       state.sel = null
       renderDiff(false)
     } catch (error) {
@@ -2377,7 +2402,7 @@ function createController(ctx, host, openPane) {
     }
     if (path.endsWith('/')) return expandFolder(path)
     state.viewed.add(path)
-    if (state.open !== path) { state.open = path; state.whole = false; resetDiff() }
+    if (state.open !== path) { state.open = path; state.whole = state.preview = false; resetDiff() }
     state.note = baseNote()
     renderStatus()
     ui?.files.repaint()
@@ -2593,13 +2618,42 @@ function createController(ctx, host, openPane) {
     ui.status.hidden = !state.note
   }
 
-  /** Diff or whole file, for an edited file in Session. A new file is always shown whole. */
+  // Its diff is all added lines. Only Session and Last commit set isNew.
+  const isAdded = file => Boolean(file.isNew) || file.status === '?' || file.status === 'A'
+
+  /** Whether the file can be read whole. A commit's changed file cannot: only the working copy is readable. */
+  const canWhole = (c, file) => !file.deleted && file.status !== 'D' && !file.path.endsWith('/')
+    && (c.scope !== 'lastCommit' || isAdded(file))
+  const modeOf = () => (state.preview ? 'preview' : state.whole ? 'whole' : 'diff')
+
+  /** Diff, whole file, or rendered Markdown. */
   function renderMode() {
     if (!ui) return
-    const file = state.context?.scope === 'session' && state.files.find(entry => entry.path === state.open)
-    ui.mode.hidden = !file || file.isNew || file.deleted || file.status === 'D'
-    for (const [whole, node] of ui.modes) node.setAttribute('aria-pressed', String(state.whole === whole))
+    const file = state.context && state.files.find(entry => entry.path === state.open)
+    ui.mode.hidden = !file || !canWhole(state.context, file)
+    for (const [id, node] of ui.modes) {
+      node.setAttribute('aria-pressed', String(modeOf() === id))
+      if (id === 'preview') node.hidden = !SDK.MessageTextContent || !MARKDOWN.test(file?.path || '')
+    }
   }
+
+  // The rendered Markdown is the app's own component, so the pane draws it beside this DOM.
+  let preview = null
+  const previewWatchers = new Set()
+  function renderPreview() {
+    // Only the file itself: recorded edits shown in its place keep their note and their diff.
+    const file = state.preview && state.diff?.plain && state.diff.lines.length && state.files.find(entry => entry.path === state.open)
+    const text = file && MARKDOWN.test(file.path) ? previewText(state.diff.lines) : null
+    ui?.root.classList.toggle('hd-previewing', text !== null)
+    if (text === preview) return
+    preview = text
+    for (const fn of previewWatchers) fn()
+  }
+  const watchPreview = fn => {
+    previewWatchers.add(fn)
+    return () => previewWatchers.delete(fn)
+  }
+  const isSplit = () => state.split && !state.diff?.plain
 
   function renderViews() {
     for (const [split, node] of ui.views) node.setAttribute('aria-pressed', String(state.split === split))
@@ -2713,7 +2767,7 @@ function createController(ctx, host, openPane) {
       cell.append(el('span', '', shownText(text, d.cap)))
       return cell
     }
-    const tint = t => (t === '+' ? ' hd-add' : t === '-' ? ' hd-del' : '')
+    const tint = t => (d?.plain ? '' : t === '+' ? ' hd-add' : t === '-' ? ' hd-del' : '')
     const hunk = line => {
       const row = el('div', 'hd-row hd-hunk')
       row.append(code(line.s))
@@ -2725,7 +2779,7 @@ function createController(ctx, host, openPane) {
       if (line.t === '@') return hunk(line)
       const row = el('div', `hd-row${tint(line.t)}${selected(i - 1, i, i + 1, null)}${isMarked(line) ? ' hd-marked' : ''}`)
       // The diff marker gets its own column, so it never runs into a line that starts with - or +.
-      row.append(number(i, line.o, null), number(i, line.n, null), el('span', 'hd-sign', line.t), code(line.s))
+      row.append(number(i, line.o, null), number(i, line.n, null), el('span', 'hd-sign', d.plain ? '' : line.t), code(line.s))
       return row
     }
     const half = (k, column, side) => {
@@ -2746,20 +2800,22 @@ function createController(ctx, host, openPane) {
     }
 
     // Built on the first split draw of this diff, and dropped with it.
-    const rows = state.split && d ? (d.rows ||= splitRows(lines)) : []
+    const split = isSplit()
+    const rows = split && d ? (d.rows ||= splitRows(lines)) : []
     // Wrapped row heights, from the CSS columns: two 5.5ch numbers and a 3ch sign, one number per split half.
     const heights = (width, ch) => {
       const fit = px => Math.max(1, Math.floor(px / ch))
       const full = fit(width), one = fit(width - 14 * ch), half = fit(width / 2 - 8.5 * ch)
       const high = (i, columns) => (i < 0 ? 1 : Math.max(1, Math.ceil(textColumns(shownText(lines[i].s, d.cap)) / columns))) * ROW
-      if (!state.split) return i => high(i, lines[i].t === '@' ? full : one)
+      if (!split) return i => high(i, lines[i].t === '@' ? full : one)
       return i => {
         const [l, r] = rows[i]
         return l >= 0 && lines[l].t === '@' ? high(l, full) : Math.max(high(l, half), high(r, half))
       }
     }
-    ui.diff.set(state.split ? rows.length : lines.length, state.split ? side : unified,
-      state.wrap && d ? { key: state.split ? rows : lines, heights } : null)
+    ui.diff.set(split ? rows.length : lines.length, split ? side : unified,
+      state.wrap && d ? { key: split ? rows : lines, heights } : null)
+    renderPreview()
     // Which comments still match is told by the diff now shown.
     if (bucket().length) renderComments()
     else renderHint()
@@ -2899,6 +2955,7 @@ function createController(ctx, host, openPane) {
         // Moves with every git answer and every recorded write or run.
         const stamp = [tree.reads, ...walked.agents.map(a => a.entry.ledger.ran.size + a.entry.ledger.seen.size)]
         if (wantsPane() && !listOnly) await paint(f, cwd, entry, model, last, stamp)
+        else if (last && ui && state.scope === 'session') stale = true // drawn when next shown
       }
       await show(await gather(tree, f, cwd, entry, { force, dismiss, turn, live, partial: (walked, listOnly) => void show(walked, false, listOnly) }), true)
     } catch (error) {
@@ -2910,6 +2967,7 @@ function createController(ctx, host, openPane) {
       }
       // Unreadable: the button keeps its last list and the next event tries again.
       if (started === epoch && wantsPane()) fail(listSeq, `Could not read the session: ${error?.message || error}`)
+      else if (started === epoch && ui && state.scope === 'session') stale = true
     } finally {
       release() // the composer and pane may have gone while this ran
     }
@@ -2978,7 +3036,7 @@ function createController(ctx, host, openPane) {
     unfold(state.closed, item)
     state.scope = 'session'
     state.viewed.add(path)
-    if (state.open !== path) { state.open = path; state.whole = false; resetDiff() }
+    if (state.open !== path) { state.open = path; state.whole = state.preview = false; resetDiff() }
     state.picked = path
     savePrefs()
     openPane()
@@ -3021,6 +3079,8 @@ function createController(ctx, host, openPane) {
     })
     const reload = iconButton('Refresh', REFRESH_ICON, () => {
       forceList = dismissGone = true
+      // Session keeps its list while it reads, so say that it is reading. The next draw replaces this.
+      if (state.scope === 'session') { state.note = 'Loading…'; renderStatus() }
       void refresh()
       check()
     })
@@ -3031,13 +3091,23 @@ function createController(ctx, host, openPane) {
 
     const status = el('div', 'hd-note')
     const mode = el('div', 'hd-mode')
-    const modes = [[false, 'Diff'], [true, 'Full file']].map(([whole, label]) => [whole, button(label, () => {
-      if (state.whole === whole) return
+    const modes = [['diff', 'Diff'], ['whole', 'Full file'], ['preview', 'Preview']].map(([id, label]) => [id, button(label, () => {
+      if (modeOf() === id) return
+      const whole = id !== 'diff'
+      const turned = whole !== state.whole
+      // Full file and Preview share one read, and a new file's diff serves all three.
+      const file = state.files.find(entry => entry.path === state.open)
+      const again = state.failed || (turned && !(file && (state.context.scope === 'session' ? file.isNew : isAdded(file))))
       state.whole = whole
-      resetDiff()
+      state.preview = id === 'preview'
+      if (again) resetDiff()
+      else {
+        state.sel = null
+        if (turned && state.diff) state.diff.plain = whole && !state.partial
+      }
       renderMode()
       renderDiff(true)
-      void loadDiff()
+      if (again) void loadDiff()
     })])
     mode.append(...modes.map(m => m[1]))
     mode.hidden = true
@@ -3118,7 +3188,7 @@ function createController(ctx, host, openPane) {
       const { diff: at, side } = press
       stopPress()
       const text = textSelection()
-      if (!text || text.every((end, k) => end === textBefore?.[k]) || state.diff !== at || (state.split && !side)) return
+      if (!text || text.every((end, k) => end === textBefore?.[k]) || state.diff !== at || (isSplit() && !side)) return
       // A half-typed comment keeps its lines: highlighting to copy must not move it.
       if (state.pending && input.value.trim()) return
       const s = document.getSelection(), range = s.getRangeAt(0)
@@ -3219,7 +3289,7 @@ function createController(ctx, host, openPane) {
       // The whole gutter drags lines: both number cells and the +/- sign.
       const no = event.target.closest('.hd-no, .hd-sign') ? lineOf(event.target) : null
       // In split the highlight stays on the side it starts on: the other one cannot be selected.
-      const cell = state.split ? event.target.closest('.hd-row.hd-code') : null
+      const cell = isSplit() ? event.target.closest('.hd-row.hd-code') : null
       const pressed = cell ? (cell.previousElementSibling ? 'new' : 'old') : null
       diff.box.classList.remove('hd-only-old', 'hd-only-new')
       if (pressed) diff.box.classList.add(`hd-only-${pressed}`)
@@ -3260,7 +3330,7 @@ function createController(ctx, host, openPane) {
       event.stopPropagation()
     })
 
-    ui = { scopes, views, wrap, status, mode, modes, all, seeAll, files, empty, diff, x, comments: box, list, editor, editorLabel, input, send: sendButton, hint, dropDrag }
+    ui = { root, scopes, views, wrap, status, mode, modes, all, seeAll, files, empty, diff, x, comments: box, list, editor, editorLabel, input, send: sendButton, hint, dropDrag }
 
     const unbind = SESSION_ATOMS.map(name => host.state[name]?.listen?.(schedulePane))
     unbind.push($visible.listen(visible => visible && schedulePane()))
@@ -3291,6 +3361,7 @@ function createController(ctx, host, openPane) {
       resetDiff() // a remount re-reads and redraws the open file
       renderDiff(false) // the list's row builder holds the lines until replaced
       ui = null
+      renderPreview()
       if (state.context) state.context.ui = state.context.drawn = null
       release()
     }
@@ -3396,7 +3467,7 @@ function createController(ctx, host, openPane) {
   // A composer that is not the focused one shows what it last had; the focused one, only what is read.
   const lastFor = sid => (sid === (read(host.state.focusedSessionId) ?? null) ? undefined : counts.get(sid))
 
-  return { settings: () => ({ ...settings }), configure, mount, subscribe, expand, listShown, reveal, lastFor, summary: () => summary, viewed: path => state.viewed.has(path), seen, toggleSeen, seenAll, toggleAll }
+  return { settings: () => ({ ...settings }), configure, mount, subscribe, expand, listShown, reveal, lastFor, summary: () => summary, watchPreview, preview: () => preview, viewed: path => state.viewed.has(path), seen, toggleSeen, seenAll, toggleAll }
 }
 
 /** Names of the host APIs this build lacks. Anything listed means: register nothing. */
@@ -3408,7 +3479,7 @@ function missing(ctx) {
     [typeof host?.paneVisibility === 'function', 'host.paneVisibility'],
     [host?.state?.cwd?.listen && host.state.focusedSessionId?.listen && host.state.activeSessionId, 'host.state'],
     [typeof window.hermesDesktop?.api === 'function', 'window.hermesDesktop.api'],
-    [typeof React.createElement === 'function' && typeof React.useEffect === 'function', 'react']
+    [typeof React.createElement === 'function' && typeof React.useEffect === 'function' && typeof React.useSyncExternalStore === 'function', 'react']
   ].filter(check => !check[0]).map(check => check[1])
 }
 
@@ -3429,7 +3500,13 @@ export default {
     function Pane() {
       const ref = React.useRef(null)
       React.useEffect(() => controller.mount(ref.current), [])
-      return React.createElement('div', { ref, style: { height: '100%', width: '100%', minHeight: 0, display: 'flex' } })
+      const text = React.useSyncExternalStore(controller.watchPreview, controller.preview)
+      const h = React.createElement
+      return h('div', { style: { height: '100%', width: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' } },
+        h('div', { ref, style: { flex: text === null ? '1 1 0' : '0 0 auto', minHeight: 0, display: 'flex' } }),
+        // previewOnly and media: false load no images. Public web links stay clickable; the app blocks local ones.
+        text === null ? null : h('div', { className: 'hd-preview', 'data-selectable-text': 'true', style: { flex: '1 1 0', minHeight: 0, overflow: 'auto', padding: '8px 12px', userSelect: 'text' } },
+          h(SDK.MessageTextContent, { text, media: false, previewOnly: true })))
     }
 
     const $shown = host.paneVisibility(PANE)

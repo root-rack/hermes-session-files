@@ -21,7 +21,7 @@ Tested with Hermes Desktop v1.1.2.
 ## Features
 
 - A **Files** button above the composer lists every file the session edited or created, including those of its subagents and kanban workers, as a folder tree with added and removed line counts.
-- A **Viewer** pane shows diffs, unified or split, with scopes Session, Uncommitted, Branch and Last commit.
+- A **Viewer** pane shows diffs, unified or split, with scopes Session, Uncommitted, Branch and Last commit. **Full file** shows a file without diff marks, and **Preview** renders Markdown.
 - **Review and reply in one pass.** Comment on any line or range in the diff, across as many files as you like. Click **Add N comments** to drop them all into the composer, with their files, line numbers and quoted code, ready to send to your agent. Nothing is sent until you press send.
 - Pick lines by clicking or dragging. Shift-click extends a range.
 - **Viewed marks.** Tick a file's box (☐ becomes ☑) in the Files list or the Viewer to mark it viewed, and click again to mark it unread; the box above the column does the whole list. The mark clears when the plugin sees the file change again; [what it misses](docs/behavior.md#viewed-marks). Marks are per session and survive a restart.
